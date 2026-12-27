@@ -27,6 +27,8 @@ jobs:
         run: |
           cc -std=c17 -Wall -Wextra -Werror -pthread tests/transport_test.c native/transport.c native/crypto.c -lcrypto -o transport-test
           timeout 30 ./transport-test
+          cc -std=c17 -Wall -Wextra -Werror tests/video_test.c -o video-test
+          ./video-test
 
   macos:
     runs-on: macos-15

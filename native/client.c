@@ -2,6 +2,7 @@
 #define COBJMACROS
 #endif
 #include "transport.h"
+#include "video.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
@@ -19,12 +20,27 @@
 #include <string.h>
 
 #define SAFE_RELEASE(p) do { if(p) { (p)->lpVtbl->Release(p); (p)=NULL; } } while(0)
-#define CHECK(x) do { hr=(x); if(FAILED(hr)) goto fail; } while(0)
+static FILE *diagnostics;
+static const char *lastStage="startup";
+static HRESULT lastResult=S_OK;
+static void trace_failure(const char *stage,HRESULT hr) {
+    lastStage=stage;lastResult=hr;
+    if(diagnostics) {fprintf(diagnostics,"%s: 0x%08lx\n",stage,(unsigned long)(uint32_t)hr);fflush(diagnostics);}
+}
+#define CHECK(x) do { hr=(x); if(FAILED(hr)) {trace_failure(#x,hr);goto fail;} } while(0)
 #define APP_END (WM_APP+1)
 #define APP_READY (WM_APP+2)
 #define APP_CLIP (WM_APP+3)
 #define APP_RTT (WM_APP+4)
-static HWND window,ipEdit,keyEdit,connectButton,hint;
+#define APP_MODE (WM_APP+5)
+static HWND window,ipEdit,keyEdit,connectButton,hint,safeCheck;
+static BOOL safeMode;
+static wchar_t failureText[512];
+static SRWLOCK imageLock=SRWLOCK_INIT;
+static uint32_t *latestImage;
+static unsigned latestWidth,latestHeight;
+static LONG softwarePresent;
+static LONG presentationMode;
 static HANDLE worker;
 static SRWLOCK wireLock=SRWLOCK_INIT;
 static cn_session wire;
@@ -47,11 +63,11 @@ typedef struct {
     ID3D11VideoProcessorEnumerator *enumerator;
     ID3D11VideoProcessor *processor;
     ID3D11VideoProcessorOutputView *out;
-    ID3D11Texture2D *upload;
+    ID3D11Texture2D *upload,*intermediate,*back;
     IMFDXGIDeviceManager *manager;
     IMFTransform *decoder;
-    UINT width,height,sw,sh,stride,resetToken,fps;
-    BOOL gpu,decoderOwnsSamples;
+    UINT width,height,codedWidth,codedHeight,cropX,cropY,sw,sh,stride,resetToken,fps;
+    BOOL gpu,decoderOwnsSamples,gdi,firstFrame,waitingForIDR;
     LONGLONG pts;
 } Render;
 
@@ -63,12 +79,23 @@ static RECT content_rect(int cw,int ch,int w,int h) {
     r.left=(cw-dw)/2;r.top=(ch-dh)/2;r.right=r.left+dw;r.bottom=r.top+dh;return r;
 }
 static void release_views(Render *r) {
-    SAFE_RELEASE(r->out);SAFE_RELEASE(r->processor);SAFE_RELEASE(r->enumerator);
+    SAFE_RELEASE(r->out);SAFE_RELEASE(r->intermediate);SAFE_RELEASE(r->back);SAFE_RELEASE(r->processor);SAFE_RELEASE(r->enumerator);
 }
-static void render_free(Render *r) {
-    if(r->decoder) IMFTransform_ProcessMessage(r->decoder,MFT_MESSAGE_NOTIFY_END_STREAMING,0);
-    SAFE_RELEASE(r->decoder);SAFE_RELEASE(r->manager);release_views(r);SAFE_RELEASE(r->upload);
+static void decoder_free(Render *r) {
+    if(r->decoder) {
+        IMFTransform_ProcessMessage(r->decoder,MFT_MESSAGE_COMMAND_FLUSH,0);
+        IMFTransform_ProcessMessage(r->decoder,MFT_MESSAGE_NOTIFY_END_STREAMING,0);
+    }
+    SAFE_RELEASE(r->decoder);SAFE_RELEASE(r->manager);r->gpu=FALSE;
+}
+static void graphics_free(Render *r) {
+    release_views(r);SAFE_RELEASE(r->upload);
     SAFE_RELEASE(r->swap);SAFE_RELEASE(r->vctx);SAFE_RELEASE(r->video);SAFE_RELEASE(r->ctx);SAFE_RELEASE(r->device);
+}
+static void render_free(Render *r) {decoder_free(r);graphics_free(r);}
+static void reset_image(void) {
+    AcquireSRWLockExclusive(&imageLock);free(latestImage);latestImage=NULL;latestWidth=latestHeight=0;
+    ReleaseSRWLockExclusive(&imageLock);InterlockedExchange(&softwarePresent,0);
 }
 static HRESULT render_init(Render *r) {
     HRESULT hr;IDXGIDevice *dxgi=NULL;IDXGIAdapter *adapter=NULL;IDXGIFactory2 *factory=NULL;
@@ -111,14 +138,22 @@ static HRESULT prepare_views(Render *r) {
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC d={0};
         d.InputFrameFormat=D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         d.InputFrameRate.Numerator=r->fps;d.InputFrameRate.Denominator=1;
-        d.InputWidth=r->width;d.InputHeight=r->height;d.OutputWidth=r->sw;d.OutputHeight=r->sh;
+        d.InputWidth=r->codedWidth;d.InputHeight=r->codedHeight;d.OutputWidth=r->sw;d.OutputHeight=r->sh;
         d.OutputFrameRate=d.InputFrameRate;d.Usage=D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         CHECK(ID3D11VideoDevice_CreateVideoProcessorEnumerator(r->video,&d,&r->enumerator));
         CHECK(ID3D11VideoDevice_CreateVideoProcessor(r->video,r->enumerator,0,&r->processor));
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od={0};od.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
         CHECK(IDXGISwapChain2_GetBuffer(r->swap,0,&IID_ID3D11Texture2D,(void**)&back));
-        CHECK(ID3D11VideoDevice_CreateVideoProcessorOutputView(r->video,(ID3D11Resource*)back,r->enumerator,&od,&r->out));
-        RECT src={0,0,(LONG)r->width,(LONG)r->height};
+        hr=ID3D11VideoDevice_CreateVideoProcessorOutputView(r->video,(ID3D11Resource*)back,r->enumerator,&od,&r->out);
+        if(FAILED(hr)) {
+            trace_failure("Direct swapchain video output view; using intermediate target",hr);
+            D3D11_TEXTURE2D_DESC td={0};td.Width=r->sw;td.Height=r->sh;td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.MipLevels=1;td.ArraySize=1;td.SampleDesc.Count=1;td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_RENDER_TARGET;
+            CHECK(ID3D11Device_CreateTexture2D(r->device,&td,NULL,&r->intermediate));
+            CHECK(ID3D11VideoDevice_CreateVideoProcessorOutputView(r->video,(ID3D11Resource*)r->intermediate,r->enumerator,&od,&r->out));
+            r->back=back;back=NULL;
+        }
+        RECT src={(LONG)r->cropX,(LONG)r->cropY,(LONG)(r->cropX+r->width),(LONG)(r->cropY+r->height)};
         RECT dst=content_rect((int)r->sw,(int)r->sh,(int)r->width,(int)r->height);
         RECT full={0,0,(LONG)r->sw,(LONG)r->sh};
         D3D11_VIDEO_COLOR black={0};
@@ -137,7 +172,7 @@ static HRESULT prepare_views(Render *r) {
 fail:
     SAFE_RELEASE(back);return hr;
 }
-static HRESULT show_sample(Render *r,IMFSample *sample) {
+static HRESULT show_gpu(Render *r,IMFSample *sample) {
     HRESULT hr=prepare_views(r);
     if(hr!=S_OK) return hr;
     IMFMediaBuffer *buffer=NULL;IMFDXGIBuffer *dxgb=NULL;
@@ -151,9 +186,9 @@ static HRESULT show_sample(Render *r,IMFSample *sample) {
         SAFE_RELEASE(buffer);
         CHECK(IMFSample_ConvertToContiguousBuffer(sample,&buffer));
         CHECK(IMFMediaBuffer_Lock(buffer,&bytes,NULL,&len));
-        if((uint64_t)len<(uint64_t)r->stride*r->height*3/2) {hr=E_FAIL;goto fail;}
+        if((uint64_t)len<(uint64_t)r->stride*r->codedHeight*3/2) {hr=E_FAIL;trace_failure("NV12 buffer too short",hr);goto fail;}
         if(!r->upload) {
-            D3D11_TEXTURE2D_DESC d={0};d.Width=r->width;d.Height=r->height;d.MipLevels=1;d.ArraySize=1;
+            D3D11_TEXTURE2D_DESC d={0};d.Width=r->codedWidth;d.Height=r->codedHeight;d.MipLevels=1;d.ArraySize=1;
             d.Format=DXGI_FORMAT_NV12;d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;
             CHECK(ID3D11Device_CreateTexture2D(r->device,&d,NULL,&r->upload));
         }
@@ -166,37 +201,91 @@ static HRESULT show_sample(Render *r,IMFSample *sample) {
     CHECK(ID3D11VideoDevice_CreateVideoProcessorInputView(r->video,(ID3D11Resource*)texture,r->enumerator,&id,&view));
     D3D11_VIDEO_PROCESSOR_STREAM stream={0};stream.Enable=TRUE;stream.pInputSurface=view;
     CHECK(ID3D11VideoContext_VideoProcessorBlt(r->vctx,r->processor,r->out,0,1,&stream));
+    if(r->intermediate) ID3D11DeviceContext_CopyResource(r->ctx,(ID3D11Resource*)r->back,(ID3D11Resource*)r->intermediate);
     // Keep at most one queued frame. A congested compositor is a drop, not a growing queue.
     hr=IDXGISwapChain2_Present(r->swap,0,DXGI_PRESENT_DO_NOT_WAIT);
     if(hr==DXGI_ERROR_WAS_STILL_DRAWING||hr==DXGI_STATUS_OCCLUDED) hr=S_OK;
+    if(FAILED(hr)) trace_failure("IDXGISwapChain2_Present",hr);
 fail:
     if(bytes) IMFMediaBuffer_Unlock(buffer);
     SAFE_RELEASE(view);SAFE_RELEASE(texture);SAFE_RELEASE(dxgb);SAFE_RELEASE(buffer);return hr;
 }
 
+// A driver-independent last resort; retain only the latest converted image.
+static HRESULT show_gdi(Render *r,IMFSample *sample) {
+    HRESULT hr=E_FAIL;IMFMediaBuffer *buffer=NULL;IMF2DBuffer2 *two=NULL;
+    BYTE *data=NULL,*base=NULL;DWORD len=0;LONG pitch=(LONG)r->stride;BOOL locked=FALSE,locked2=FALSE;
+    CHECK(IMFSample_ConvertToContiguousBuffer(sample,&buffer));
+    if(SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer,&IID_IMF2DBuffer2,(void**)&two))&&
+        SUCCEEDED(IMF2DBuffer2_Lock2DSize(two,MF2DBuffer_LockFlags_Read,&data,&pitch,&base,&len))) {
+        locked2=TRUE;
+        if(!data||!base||data<base||(size_t)(data-base)>len||pitch<=0) {hr=E_FAIL;trace_failure("Invalid two-dimensional NV12 layout",hr);goto fail;}
+        len-=(DWORD)(data-base);
+    } else {
+        CHECK(IMFMediaBuffer_Lock(buffer,&data,NULL,&len));locked=TRUE;
+    }
+    if(!locked2&&(uint64_t)len==(uint64_t)r->codedWidth*r->codedHeight*3/2) pitch=(LONG)r->codedWidth;
+    AcquireSRWLockExclusive(&imageLock);
+    if(!latestImage||latestWidth!=r->width||latestHeight!=r->height) {
+        uint32_t *next=realloc(latestImage,(size_t)r->width*r->height*4);
+        if(!next) {ReleaseSRWLockExclusive(&imageLock);hr=E_OUTOFMEMORY;trace_failure("BGRA allocation",hr);goto fail;}
+        latestImage=next;latestWidth=r->width;latestHeight=r->height;
+    }
+    int ok=pitch>0&&cn_nv12_bgra(data,len,(unsigned)pitch,r->codedHeight,r->cropX,r->cropY,r->width,r->height,latestImage);
+    ReleaseSRWLockExclusive(&imageLock);
+    if(!ok) {hr=E_FAIL;trace_failure("NV12 image layout",hr);goto fail;}
+    InterlockedExchange(&softwarePresent,1);InvalidateRect(window,NULL,FALSE);hr=S_OK;
+fail:
+    if(locked2) IMF2DBuffer2_Unlock2D(two);
+    if(locked) IMFMediaBuffer_Unlock(buffer);
+    SAFE_RELEASE(two);SAFE_RELEASE(buffer);return hr;
+}
+static HRESULT show_sample(Render *r,IMFSample *sample) {
+    HRESULT hr=r->gdi?show_gdi(r,sample):show_gpu(r,sample);
+    if(hr==S_OK&&!r->firstFrame) {
+        r->firstFrame=TRUE;
+        InterlockedExchange(&connected,1);
+        PostMessageW(window,APP_READY,r->gpu?2:r->gdi?0:1,0);
+        if(diagnostics) {fprintf(diagnostics,"First frame presented, DXVA=%d, GDI=%d\n",r->gpu,r->gdi);fflush(diagnostics);}
+    }
+    return hr;
+}
 static HRESULT output_type(Render *r) {
     HRESULT hr=E_FAIL;IMFMediaType *type=NULL;
     for(DWORD i=0;;i++) {
         hr=IMFTransform_GetOutputAvailableType(r->decoder,0,i,&type);if(FAILED(hr)) break;
         GUID subtype;
         if(SUCCEEDED(IMFMediaType_GetGUID(type,&MF_MT_SUBTYPE,&subtype))&&IsEqualGUID(&subtype,&MFVideoFormat_NV12)) {
+            UINT64 size=0;UINT32 w=r->width,h=r->height,stride=0,x=0,y=0;
+            if(SUCCEEDED(IMFMediaType_GetUINT64(type,&MF_MT_FRAME_SIZE,&size))) {w=(UINT32)(size>>32);h=(UINT32)size;}
+            MFVideoArea aperture={0};UINT32 actual=0;
+            if(SUCCEEDED(IMFMediaType_GetBlob(type,&MF_MT_MINIMUM_DISPLAY_APERTURE,(UINT8*)&aperture,sizeof(aperture),&actual))&&
+               actual==sizeof(aperture)&&aperture.OffsetX.value>=0&&aperture.OffsetY.value>=0&&
+               aperture.Area.cx==(LONG)r->width&&aperture.Area.cy==(LONG)r->height) {
+                x=(UINT32)aperture.OffsetX.value;y=(UINT32)aperture.OffsetY.value;
+            }
+            if((w|h|x|y)&1u||w>4096||h>2304||x>w||y>h||r->width>w-x||r->height>h-y) {SAFE_RELEASE(type);continue;}
+            if(FAILED(IMFMediaType_GetUINT32(type,&MF_MT_DEFAULT_STRIDE,&stride))) stride=w;
+            if(stride<w||stride>w+4096||stride&1u) {SAFE_RELEASE(type);continue;}
             hr=IMFTransform_SetOutputType(r->decoder,0,type,0);
             if(SUCCEEDED(hr)) {
-                UINT32 stride=0;UINT64 size=0;
-                if(SUCCEEDED(IMFMediaType_GetUINT64(type,&MF_MT_FRAME_SIZE,&size)) &&
-                   ((UINT32)(size>>32)!=r->width||(UINT32)size!=r->height)) {hr=E_FAIL;SAFE_RELEASE(type);break;}
-                if(FAILED(IMFMediaType_GetUINT32(type,&MF_MT_DEFAULT_STRIDE,&stride))) stride=r->width;
-                if(stride<r->width||stride>r->width+4096) {hr=E_FAIL;SAFE_RELEASE(type);break;}
-                r->stride=stride;
+                if(r->codedWidth!=w||r->codedHeight!=h||r->cropX!=x||r->cropY!=y) {
+                    release_views(r);SAFE_RELEASE(r->upload);
+                }
+                r->codedWidth=w;r->codedHeight=h;r->cropX=x;r->cropY=y;r->stride=stride;
                 MFT_OUTPUT_STREAM_INFO info;
                 hr=IMFTransform_GetOutputStreamInfo(r->decoder,0,&info);
-                if(SUCCEEDED(hr)) r->decoderOwnsSamples=(info.dwFlags&(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))!=0;
+                if(SUCCEEDED(hr)) {
+                    r->decoderOwnsSamples=(info.dwFlags&(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))!=0;
+                    if(diagnostics) {fprintf(diagnostics,"NV12 coded=%ux%u visible=%ux%u crop=%u,%u stride=%u flags=0x%lx size=%lu alignment=%lu\n",w,h,r->width,r->height,x,y,stride,(unsigned long)info.dwFlags,(unsigned long)info.cbSize,(unsigned long)info.cbAlignment);fflush(diagnostics);}
+                } else trace_failure("GetOutputStreamInfo",hr);
                 SAFE_RELEASE(type);return hr;
             }
+            trace_failure("SetOutputType NV12",hr);
         }
         SAFE_RELEASE(type);
     }
-    SAFE_RELEASE(type);return hr;
+    SAFE_RELEASE(type);trace_failure("Negotiate NV12 output type",hr);return hr;
 }
 // Microsoft inbox H.264 decoder. Give it a DXGI manager to enable DXVA when the driver supports it.
 static const GUID decoderClass={0x62ce7e72,0x4c71,0x4d20,{0xb1,0x5d,0x45,0x28,0x31,0xa8,0x7d,0x9d}};
@@ -218,7 +307,8 @@ static HRESULT decoder_init(Render *r,BOOL accelerate) {
     CHECK(IMFMediaType_SetGUID(type,&MF_MT_SUBTYPE,&MFVideoFormat_H264));
     CHECK(IMFMediaType_SetUINT64(type,&MF_MT_FRAME_SIZE,((UINT64)r->width<<32)|r->height));
     CHECK(IMFMediaType_SetUINT64(type,&MF_MT_FRAME_RATE,((UINT64)r->fps<<32)|1));
-    CHECK(IMFMediaType_SetUINT32(type,&MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive));
+    CHECK(IMFMediaType_SetUINT32(type,&MF_MT_INTERLACE_MODE,MFVideoInterlace_MixedInterlaceOrProgressive));
+    CHECK(IMFMediaType_SetUINT64(type,&MF_MT_PIXEL_ASPECT_RATIO,((UINT64)1<<32)|1));
     CHECK(IMFTransform_SetInputType(r->decoder,0,type,0));
     CHECK(output_type(r));
     CHECK(IMFTransform_ProcessMessage(r->decoder,MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0));
@@ -235,20 +325,28 @@ static HRESULT drain(Render *r) {
             MFT_OUTPUT_STREAM_INFO info;
             CHECK(IMFTransform_GetOutputStreamInfo(r->decoder,0,&info));
             CHECK(MFCreateSample(&owned));
-            DWORD n=r->stride*r->height*3/2;
+            DWORD n=r->stride*r->codedHeight*3/2;
             if(info.cbSize>n) n=info.cbSize;
-            CHECK(MFCreateMemoryBuffer(n,&buffer));
+            DWORD alignment=info.cbAlignment;
+            if(alignment&&(alignment&(alignment-1))==0) alignment--;
+            if(alignment<MF_16_BYTE_ALIGNMENT) alignment=MF_16_BYTE_ALIGNMENT;
+            CHECK(MFCreateAlignedMemoryBuffer(n,alignment,&buffer));
             CHECK(IMFSample_AddBuffer(owned,buffer));SAFE_RELEASE(buffer);
             out.pSample=owned;
         }
         hr=IMFTransform_ProcessOutput(r->decoder,0,1,&out,&status);
         SAFE_RELEASE(out.pEvents);
-        if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT) {SAFE_RELEASE(owned);return S_OK;}
+        if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT) {if(out.pSample!=owned) SAFE_RELEASE(out.pSample);SAFE_RELEASE(owned);return S_OK;}
         if(hr==MF_E_TRANSFORM_STREAM_CHANGE) {
+            if(diagnostics) {fprintf(diagnostics,"Decoder signaled stream format change\n");fflush(diagnostics);}
+            if(out.pSample!=owned) SAFE_RELEASE(out.pSample);
             SAFE_RELEASE(owned);hr=output_type(r);if(FAILED(hr)) return hr;continue;
         }
-        if(SUCCEEDED(hr)&&out.pSample) hr=show_sample(r,out.pSample);
+        if(FAILED(hr)) trace_failure("IMFTransform_ProcessOutput",hr);
+        if(SUCCEEDED(hr)&&out.pSample&&(out.dwStatus&MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)!=MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) hr=show_sample(r,out.pSample);
+        BOOL noSample=!out.pSample||(out.dwStatus&MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)==MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE;
         if(out.pSample!=owned) SAFE_RELEASE(out.pSample);
+        if(SUCCEEDED(hr)&&noSample) {SAFE_RELEASE(owned);return S_OK;}
 fail:
         SAFE_RELEASE(buffer);SAFE_RELEASE(owned);if(FAILED(hr)) return hr;
     }
@@ -262,7 +360,8 @@ static HRESULT decode(Render *r,const uint8_t *data,DWORD n) {
     r->pts+=10000000/r->fps;
     hr=IMFTransform_ProcessInput(r->decoder,0,sample,0);
     if(hr==MF_E_NOTACCEPTING) {CHECK(drain(r));hr=IMFTransform_ProcessInput(r->decoder,0,sample,0);}
-    if(SUCCEEDED(hr)) hr=drain(r);
+    if(FAILED(hr)) trace_failure("IMFTransform_ProcessInput",hr);
+    else hr=drain(r);
 fail:
     SAFE_RELEASE(sample);SAFE_RELEASE(buffer);return hr;
 }
@@ -285,8 +384,39 @@ static void clipboard_from_mac(const uint8_t *p,uint32_t n) {
     GlobalUnlock(h);
     if(!PostMessageW(window,APP_CLIP,0,(LPARAM)h)) GlobalFree(h);
 }
+static void open_diagnostics(void) {
+    wchar_t path[MAX_PATH];
+    DWORD n=GetTempPathW(MAX_PATH,path);
+    if(n&&n<MAX_PATH-24) {
+        wcscat(path,L"CapillaryNetwork.log");
+        diagnostics=_wfopen(path,L"w");
+    }
+}
+static const wchar_t *failure_detail(void) {
+    swprintf(failureText,sizeof(failureText)/sizeof(failureText[0]),
+        L"Video failed (0x%08lX). See %%TEMP%%\\CapillaryNetwork.log; enable compatibility mode to retry.",
+        (unsigned long)(uint32_t)lastResult);
+    return failureText;
+}
+static void report_mode(Render *r) {
+    if(r->firstFrame) PostMessageW(window,APP_MODE,r->gpu?2:r->gdi?0:1,0);
+}
+static HRESULT recover_decoder(Render *r) {
+    // Drop the decoder's reference history and resume on a fresh IDR.
+    if(r->gpu) {
+        decoder_free(r);r->waitingForIDR=TRUE;
+        HRESULT hr=decoder_init(r,FALSE);
+        if(SUCCEEDED(hr)) {report_mode(r);return hr;}
+    }
+    if(!r->gdi) {
+        decoder_free(r);graphics_free(r);r->gdi=TRUE;r->waitingForIDR=TRUE;
+        HRESULT hr=decoder_init(r,FALSE);if(SUCCEEDED(hr)) report_mode(r);return hr;
+    }
+    return FAILED(lastResult)?lastResult:E_FAIL;
+}
 static DWORD WINAPI run_client(void *arg) {
     (void)arg;const wchar_t *failure=L"Connection closed.";
+    open_diagnostics();lastStage="startup";lastResult=S_OK;
     cn_socket sock=cn_connect(address,(uint16_t)portNumber);
     if(sock==CN_BAD) {failure=L"Could not connect to Mac. Check the IP and firewall.";goto end_early;}
     AcquireSRWLockExclusive(&wireLock);active=sock;
@@ -298,21 +428,36 @@ static DWORD WINAPI run_client(void *arg) {
     HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);
     HRESULT mf=FAILED(co)?co:MFStartup(MF_VERSION,MFSTARTUP_LITE);
     Render r={0};uint8_t *data=malloc(maxRecord+32);
-    uint8_t kind;uint32_t n;
-    if(FAILED(mf)||!data) {failure=L"Media Foundation initialization failed.";goto end_render;}
-    if(!cn_recv(&wire,&kind,data,maxRecord+32,&n)||kind!=CN_CONFIG||n!=12) goto end_render;
+    uint8_t kind;uint32_t n;HRESULT hr;
+    if(FAILED(mf)||!data) {trace_failure("Initialize Media Foundation",FAILED(mf)?mf:E_OUTOFMEMORY);failure=failure_detail();goto end_render;}
+    if(!cn_recv(&wire,&kind,data,maxRecord+32,&n)||kind!=CN_CONFIG||n!=12) {failure=L"Mac closed before sending video configuration.";goto end_render;}
     r.width=cn_get32(data);r.height=cn_get32(data+4);r.fps=cn_get32(data+8);
-    if(r.width<2||r.width>3840||r.height<2||r.height>2160||(r.width&1)||(r.height&1)||!r.fps||r.fps>120) goto end_render;
-    if(FAILED(render_init(&r))) {failure=L"Direct3D 11 video presentation unavailable.";goto end_render;}
-    if(FAILED(decoder_init(&r,TRUE))) {
-        SAFE_RELEASE(r.decoder);SAFE_RELEASE(r.manager);r.gpu=FALSE;
-        if(FAILED(decoder_init(&r,FALSE))) {failure=L"H.264 Media Foundation decoder unavailable.";goto end_render;}
+    if(r.width<2||r.width>3840||r.height<2||r.height>2160||(r.width&1)||(r.height&1)||!r.fps||r.fps>120) {failure=L"Invalid remote video configuration.";goto end_render;}
+    if(diagnostics) {fprintf(diagnostics,"Authenticated; video %ux%u @ %u FPS\n",r.width,r.height,r.fps);fflush(diagnostics);}
+    r.codedWidth=r.width;r.codedHeight=r.height;r.stride=r.width;r.waitingForIDR=TRUE;
+    r.gdi=safeMode;
+    if(!r.gdi&&FAILED(render_init(&r))) {graphics_free(&r);r.gdi=TRUE;}
+    hr=decoder_init(&r,!r.gdi);
+    if(FAILED(hr)&&!r.gdi) {
+        decoder_free(&r);hr=decoder_init(&r,FALSE);
+        if(FAILED(hr)) {decoder_free(&r);graphics_free(&r);r.gdi=TRUE;hr=decoder_init(&r,FALSE);}
     }
+    if(FAILED(hr)) {failure=failure_detail();goto end_render;}
     InterlockedExchange(&frameWidth,(LONG)r.width);InterlockedExchange(&frameHeight,(LONG)r.height);
-    InterlockedExchange(&connected,1);PostMessageW(window,APP_READY,r.gpu,0);
     while(!InterlockedCompareExchange(&closing,0,0)&&cn_recv(&wire,&kind,data,maxRecord+32,&n)) {
         if(kind==CN_VIDEO&&n>8) {
-            if(FAILED(decode(&r,data+8,n-8))) {failure=L"Video decode/presentation failed. Try reconnecting.";break;}
+            BOOL idr=cn_h264_idr(data+8,n-8);
+            if(r.waitingForIDR&&!idr) continue;
+            if(r.waitingForIDR&&diagnostics) {fprintf(diagnostics,"Received IDR access unit (%u bytes)\n",n-8);fflush(diagnostics);}
+            r.waitingForIDR=FALSE;
+            hr=decode(&r,data+8,n-8);
+            for(int retries=0;FAILED(hr)&&retries<2;retries++) {
+                if(diagnostics) {fprintf(diagnostics,"Recovering from %s (0x%08lx); DXVA=%d, GDI=%d\n",lastStage,(unsigned long)(uint32_t)hr,r.gpu,r.gdi);fflush(diagnostics);}
+                if(FAILED(recover_decoder(&r))) break;
+                if(!idr) {hr=S_OK;break;}
+                r.waitingForIDR=FALSE;hr=decode(&r,data+8,n-8);
+            }
+            if(FAILED(hr)) {failure=failure_detail();break;}
         } else if(kind==CN_CLIP&&n<=65536) clipboard_from_mac(data,n);
         else if(kind==CN_PONG&&n==8) {
             LARGE_INTEGER now;QueryPerformanceCounter(&now);
@@ -323,14 +468,16 @@ static DWORD WINAPI run_client(void *arg) {
     }
 end_render:
     InterlockedExchange(&connected,0);
-    render_free(&r);free(data);
+    render_free(&r);reset_image();free(data);
     if(SUCCEEDED(mf)) MFShutdown();
     if(SUCCEEDED(co)) CoUninitialize();
 end_socket:
     AcquireSRWLockExclusive(&wireLock);
     cn_interrupt(sock);cn_close(sock);active=CN_BAD;cn_session_free(&wire);ReleaseSRWLockExclusive(&wireLock);
 end_early:
-    cn_zero(pairingKey,32);PostMessageW(window,APP_END,0,(LPARAM)failure);return 0;
+    cn_zero(pairingKey,32);
+    if(diagnostics) {fprintf(diagnostics,"Session ended.\n");fclose(diagnostics);diagnostics=NULL;}
+    PostMessageW(window,APP_END,0,(LPARAM)failure);return 0;
 }
 static uint32_t modifiers(void) {
     return ((GetKeyState(VK_SHIFT)&0x8000)?1u:0u)|((GetKeyState(VK_CONTROL)&0x8000)?2u:0u)|
@@ -386,10 +533,11 @@ static void start_connection(void) {
     if(worker) return;
     char key[80];GetWindowTextA(ipEdit,address,sizeof(address));GetWindowTextA(keyEdit,key,sizeof(key));
     if(!cn_unhex(key,pairingKey)) {MessageBoxW(window,L"Paste the 64-character pairing key shown on your Mac.",L"CapillaryNetwork",MB_OK|MB_ICONINFORMATION);cn_zero(key,sizeof(key));return;}
-    cn_zero(key,sizeof(key));SetWindowTextW(keyEdit,L"");
-    EnableWindow(connectButton,FALSE);SetWindowTextW(hint,L"Connecting…");
+    cn_zero(key,sizeof(key));
+    safeMode=SendMessageW(safeCheck,BM_GETCHECK,0,0)==BST_CHECKED;
+    EnableWindow(connectButton,FALSE);EnableWindow(safeCheck,FALSE);SetWindowTextW(hint,L"Connecting and waiting for video…");
     worker=CreateThread(NULL,0,run_client,NULL,0,NULL);
-    if(!worker) {EnableWindow(connectButton,TRUE);cn_zero(pairingKey,32);SetWindowTextW(hint,L"Could not start connection thread.");}
+    if(!worker) {EnableWindow(connectButton,TRUE);EnableWindow(safeCheck,TRUE);cn_zero(pairingKey,32);SetWindowTextW(hint,L"Could not start connection thread.");}
 }
 static void discover(void) {
     cn_socket s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(s==CN_BAD) return;
@@ -407,7 +555,13 @@ static void discover(void) {
 }
 static void show_setup(BOOL yes) {
     ShowWindow(ipEdit,yes?SW_SHOW:SW_HIDE);ShowWindow(keyEdit,yes?SW_SHOW:SW_HIDE);
-    ShowWindow(connectButton,yes?SW_SHOW:SW_HIDE);ShowWindow(hint,yes?SW_SHOW:SW_HIDE);
+    ShowWindow(connectButton,yes?SW_SHOW:SW_HIDE);ShowWindow(hint,yes?SW_SHOW:SW_HIDE);ShowWindow(safeCheck,yes?SW_SHOW:SW_HIDE);
+}
+static const wchar_t *mode_name(LONG mode) {
+    return mode==2?L"DXVA / D3D11":mode==1?L"CPU decode / D3D11":L"Compatibility mode";
+}
+static void update_title(HWND h) {
+    wchar_t title[128];swprintf(title,128,L"CapillaryNetwork — Mac | %ls",mode_name(presentationMode));SetWindowTextW(h,title);
 }
 static LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l) {
     switch(m) {
@@ -415,20 +569,24 @@ static LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l) {
         ipEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,24,70,330,27,h,(HMENU)1,NULL,NULL);
         keyEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_PASSWORD,24,108,500,27,h,(HMENU)2,NULL,NULL);
         connectButton=CreateWindowW(L"BUTTON",L"Connect",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON,24,148,125,32,h,(HMENU)3,NULL,NULL);
-        hint=CreateWindowW(L"STATIC",L"Enter Mac IPv4 address and pairing key.",WS_CHILD|WS_VISIBLE,24,25,510,35,h,NULL,NULL,NULL);
+        hint=CreateWindowW(L"STATIC",L"Enter Mac IPv4 address and pairing key.",WS_CHILD|WS_VISIBLE,24,16,700,48,h,NULL,NULL,NULL);
+        safeCheck=CreateWindowW(L"BUTTON",L"Compatibility mode (CPU decode and display)",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,24,190,420,28,h,(HMENU)4,NULL,NULL);
         SendMessageW(ipEdit,EM_SETCUEBANNER,TRUE,(LPARAM)L"Mac IP address");
         SendMessageW(keyEdit,EM_SETCUEBANNER,TRUE,(LPARAM)L"64-character pairing key");
+        SendMessageW(keyEdit,EM_SETLIMITTEXT,64,0);
         HFONT font=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        HWND controls[]={ipEdit,keyEdit,connectButton,hint};
-        for(int i=0;i<4;i++) SendMessageW(controls[i],WM_SETFONT,(WPARAM)font,TRUE);
+        HWND controls[]={ipEdit,keyEdit,connectButton,hint,safeCheck};
+        for(int i=0;i<5;i++) SendMessageW(controls[i],WM_SETFONT,(WPARAM)font,TRUE);
         discover();return 0;
     case WM_COMMAND: if(LOWORD(w)==3&&HIWORD(w)==BN_CLICKED) start_connection();return 0;
     case APP_READY:
-        show_setup(FALSE);SetWindowTextW(h,w?L"CapillaryNetwork — Mac (DXVA requested)":L"CapillaryNetwork — Mac (CPU decode)");
-        SetFocus(h);SetTimer(h,1,2000,NULL);return 0;
+        show_setup(FALSE);presentationMode=(LONG)w;update_title(h);
+        SetFocus(h);SetTimer(h,1,2000,NULL);if(softwarePresent) InvalidateRect(h,NULL,FALSE);return 0;
+    case APP_MODE:
+        presentationMode=(LONG)w;update_title(h);return 0;
     case APP_END:
         if(worker) {WaitForSingleObject(worker,INFINITE);CloseHandle(worker);worker=NULL;}
-        KillTimer(h,1);show_setup(TRUE);EnableWindow(connectButton,TRUE);SetWindowTextW(hint,(const wchar_t*)l);
+        KillTimer(h,1);show_setup(TRUE);EnableWindow(connectButton,TRUE);EnableWindow(safeCheck,TRUE);SetWindowTextW(connectButton,L"Reconnect");SetWindowTextW(hint,(const wchar_t*)l);
         SetWindowTextW(h,L"CapillaryNetwork");InvalidateRect(h,NULL,TRUE);return 0;
     case APP_CLIP: {
         HGLOBAL data=(HGLOBAL)l;
@@ -436,13 +594,31 @@ static LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l) {
         else GlobalFree(data);return 0;
     }
     case APP_RTT: {
-        wchar_t title[128];swprintf(title,128,L"CapillaryNetwork — Mac | control RTT %llu ms",(unsigned long long)w);
+        wchar_t title[128];swprintf(title,128,L"CapillaryNetwork — Mac | %ls | RTT %llu ms",mode_name(presentationMode),(unsigned long long)w);
         SetWindowTextW(h,title);return 0;
     }
     case WM_TIMER:
         if(w==1&&connected) {LARGE_INTEGER t;uint8_t p[8];QueryPerformanceCounter(&t);cn_put64(p,(uint64_t)t.QuadPart);send_ui(CN_PING,p,8);}
         return 0;
-    case WM_ERASEBKGND: if(connected) return 1;break;
+    case WM_PAINT:
+        if(softwarePresent) {
+            PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT rc;GetClientRect(h,&rc);
+            AcquireSRWLockShared(&imageLock);
+            if(latestImage&&latestWidth&&latestHeight) {
+                RECT dst=content_rect(rc.right,rc.bottom,latestWidth,latestHeight);
+                FillRect(dc,&rc,(HBRUSH)GetStockObject(BLACK_BRUSH));
+                BITMAPINFO bi={0};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth=(LONG)latestWidth;bi.bmiHeader.biHeight=-(LONG)latestHeight;
+                bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
+                SetStretchBltMode(dc,COLORONCOLOR);
+                StretchDIBits(dc,dst.left,dst.top,dst.right-dst.left,dst.bottom-dst.top,
+                    0,0,latestWidth,latestHeight,latestImage,&bi,DIB_RGB_COLORS,SRCCOPY);
+            }
+            ReleaseSRWLockShared(&imageLock);EndPaint(h,&ps);return 0;
+        }
+        break;
+    case WM_SIZE: if(softwarePresent) InvalidateRect(h,NULL,FALSE);break;
+    case WM_ERASEBKGND: if(connected||softwarePresent) return 1;break;
     case WM_MOUSEMOVE: if(connected) mouse_record(GET_X_LPARAM(l),GET_Y_LPARAM(l),-1,0,0);return 0;
     case WM_LBUTTONDOWN:case WM_RBUTTONDOWN:case WM_MBUTTONDOWN:
     case WM_LBUTTONDBLCLK:case WM_RBUTTONDBLCLK:case WM_MBUTTONDBLCLK:

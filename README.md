@@ -15,7 +15,7 @@ The [Releases](https://github.com/xt9y-org/CapillaryNetwork/releases) page recei
 2. Launch the Mac host and grant Screen Recording and Accessibility in System Settings. Restart the host after granting Screen Recording if necessary.
 3. Launch the Windows client. It attempts local broadcast discovery. If the IP address is not detected, use the IPv4 address shown on the Mac.
 4. Copy the private 64-hex-character pairing key from the Mac to the Windows connection window, and connect. The Mac accepts only one authenticated connection at a time.
-5. The client presents the Mac's primary desktop. Click inside the remote window for keyboard and mouse control. Close the host or client to disconnect. Restarting the host generates a fresh key.
+5. The client presents the Mac's primary desktop. If native graphics decoding or presentation fails, it attempts CPU decoding and then a Win32 compatibility renderer. The Compatibility mode checkbox bypasses Direct3D. The masked pairing key is retained in the client window for reconnects only; it is not saved to disk. Windows diagnostics are written to `%TEMP%\CapillaryNetwork.log` (no pairing keys or screen data). Click inside the remote window for keyboard and mouse control. Close the host or client to disconnect. Restarting the host generates a fresh key.
 
 The client renders its own Windows cursor. The host captures the Mac display without a cursor. Ctrl+Shift+V sends Windows clipboard text to the Mac. Ctrl+Shift+C requests the Mac clipboard into Windows. Windows shortcuts intercepted by the OS (such as Alt+Tab or Win+L) remain local. The keyboard mapping uses common physical keys, not IME/Unicode composition.
 
@@ -23,7 +23,7 @@ The client renders its own Windows cursor. The host captures the Mac display wit
 
 - Blood 0.0.25: pinned executable entry point and session policy. Native C/Objective-C adapters implement the platform-specific capture, networking, cryptographic operations and UI; this is not yet a pure Blood codebase.
 - macOS: ScreenCaptureKit, native NV12 frames, hardware-required VideoToolbox H.264 low-latency encoder, no frame reordering. Capture is skipped before encoding while an encoder operation is in flight.
-- Windows: Win32 window, the inbox Media Foundation H.264 decoder with D3D11 device-manager acceleration requested; NV12 surfaces go directly through the D3D11 video processor, with a CPU-buffer upload fallback. DXGI flip-discard swapchain, maximum presentation queue depth one.
+- Windows: Win32 window, the inbox Media Foundation H.264 decoder with D3D11 device-manager acceleration requested; NV12 surfaces go directly through the D3D11 video processor, with a CPU-buffer upload fallback and a software-decoded Win32 GDI compatibility renderer. DXGI flip-discard swapchain, maximum presentation queue depth one.
 - Transport: versioned, bounded records, mutual PSK challenge-response, separate per-direction encryption and authentication keys, OS AES-256-CBC and HMAC-SHA256 with authentication before decryption, random IVs and ordered sequence numbers. TCP_NODELAY and bounded writes. No stream playback buffer. This custom protocol has not received a security audit. Never expose the host port publicly or share the pairing key. Discovery alone does not grant access.
 - Metrics: client caption reports authenticated control round-trip time, **not input-to-photon latency**.
 
