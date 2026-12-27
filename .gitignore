@@ -3,3 +3,5 @@
 /.blood/
 /*.exe
 /*.dSYM
+/device-test
+/video-test

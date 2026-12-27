@@ -25,11 +25,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test wire protocol
         run: |
-          cc -std=c17 -Wall -Wextra -Werror -pthread tests/transport_test.c native/transport.c native/crypto.c -lcrypto -o transport-test
+          cc -std=c17 -Wall -Wextra -Werror -pthread tests/transport_test.c native/shared/transport.c native/shared/crypto.c -lcrypto -o transport-test
           timeout 30 ./transport-test
           cc -std=c17 -Wall -Wextra -Werror tests/video_test.c -o video-test
           ./video-test
-          cc -std=c17 -Wall -Wextra -Werror tests/device_test.c native/transport.c native/crypto.c -lcrypto -o device-test
+          cc -std=c17 -Wall -Wextra -Werror tests/device_test.c native/shared/transport.c native/shared/crypto.c -lcrypto -o device-test
           ./device-test
 
   macos:
@@ -45,7 +45,7 @@ jobs:
       - name: Verify native transport
         run: |
           test "$(uname -m)" = arm64
-          cc -std=c17 -pthread tests/transport_test.c native/transport.c native/crypto.c -framework Security -o transport-test
+          cc -std=c17 -pthread tests/transport_test.c native/shared/transport.c native/shared/crypto.c -framework Security -o transport-test
           ./transport-test
       - name: Build and package macOS application
         run: |

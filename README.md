@@ -1,46 +1,76 @@
 # CapillaryNetwork
 
-An experimental native macOS host and Windows remote-display client for a trusted local network. No Moonlight, Sunshine, FFmpeg or runtime language installation.
+A native macOS host and Windows remote desktop client for a trusted local network.
+Stream your Mac into a Windows window with keyboard, mouse, clipboard and audio support.
+No Moonlight, Sunshine, FFmpeg or additional runtime required.
 
-## Download
+## Use
 
-The [Releases](https://github.com/xt9y-org/CapillaryNetwork/releases) page receives a pre-release after **both native builds and protocol tests pass**. Every push to main automatically starts the [build workflow](https://github.com/xt9y-org/CapillaryNetwork/actions). No manual compilation is required for end users.
+Download both apps from [Releases](https://github.com/xt9y-org/CapillaryNetwork/releases).
 
-- macOS 15+ Apple Silicon: extract the ZIP and open CapillaryNetwork.app. It is ad-hoc signed, not notarized. macOS may require manually approving the app under Privacy & Security. Only approve builds from this repository whose checksums you verify.
-- Windows 10/11 x64: download and launch the EXE. It is not Authenticode-signed. Windows N editions may need Microsoft's Media Feature Pack. A D3D11 video-capable graphics driver is required.
+1. Open the macOS app and grant Screen Recording and Accessibility permissions. Restart it if prompted.
+2. Open the Windows executable on the same local network.
+3. Enter the Mac's IP address and pairing key, then select Connect.
+4. Click the remote desktop to control it. Select a saved Mac to reconnect without entering the key again.
 
-## Connect
+The Mac keeps its pairing key in the user’s local Keychain; Windows protects saved profiles with DPAPI.
+Resetting the Mac key revokes saved connections. Discovery uses UDP; an authenticated TCP
+connection carries the desktop, input and audio.
 
-1. Place both computers on the same trusted local network, preferably wired. The Windows PC does not need Thunderbolt.
-2. Launch the Mac host and grant Screen Recording and Accessibility in System Settings. Restart the host after granting Screen Recording if necessary.
-3. Launch the Windows client. It attempts local broadcast discovery. If the IP address is not detected, use the IPv4 address shown on the Mac.
-4. Copy the private 64-hex-character pairing key from the Mac to the Windows connection window, and connect. The Mac accepts only one authenticated connection at a time.
-5. The client presents the Mac's primary desktop. If native graphics decoding or presentation fails, it attempts CPU decoding and then a Win32 compatibility renderer. The Compatibility mode checkbox bypasses Direct3D. The saved pairing key is encrypted at rest using Windows DPAPI. Windows diagnostics are written to `%TEMP%\CapillaryNetwork.log` (no pairing keys or screen data). Click inside the remote window for keyboard and mouse control. Close the host or client to disconnect. The host stores its randomly generated 256-bit pairing secret in the current Mac user’s local Keychain. It remains unchanged across restarts. Reset pairing key intentionally revokes saved connections. Windows stores authenticated Mac profiles encrypted with user-scoped DPAPI in HKCU and rediscovery matches the public device fingerprint before authenticating. Select a saved Mac to connect; forget it to delete its saved profile.
+On Windows, Ctrl+Shift+V sends clipboard text to the Mac; Ctrl+Shift+C retrieves it.
+Use the window system menu to disconnect. Compatibility mode is available if GPU presentation fails.
+Audio plays on Windows; the host attempts to mute the Mac's output and restore it on disconnect.
 
-The client renders its own Windows cursor. The host captures the Mac display without a cursor. Ctrl+Shift+V sends Windows clipboard text to the Mac. Ctrl+Shift+C requests the Mac clipboard into Windows. Windows shortcuts intercepted by the OS (such as Alt+Tab or Win+L) remain local. The keyboard mapping uses common physical keys, not IME/Unicode composition.
+## Source
 
-## Implementation
-
-- Blood 0.0.25: pinned executable entry point and session policy. Native C/Objective-C adapters implement the platform-specific capture, networking, cryptographic operations and UI; this is not yet a pure Blood codebase.
-- macOS: ScreenCaptureKit, native NV12 frames, hardware-required VideoToolbox H.264 low-latency encoder, no frame reordering. Capture is skipped before encoding while an encoder operation is in flight.
-- Windows: Win32 window, the inbox Media Foundation H.264 decoder with D3D11 device-manager acceleration requested; NV12 surfaces go directly through the D3D11 video processor, with a CPU-buffer upload fallback and a software-decoded Win32 GDI compatibility renderer. DXGI flip-discard swapchain, maximum presentation queue depth one.
-- Transport: versioned, bounded records, mutual PSK challenge-response, separate per-direction encryption and authentication keys, OS AES-256-CBC and HMAC-SHA256 with authentication before decryption, random IVs and ordered sequence numbers. TCP_NODELAY and bounded writes. No stream playback buffer. This custom protocol has not received a security audit. Never expose the host port publicly or share the pairing key. Discovery alone does not grant access.
-- Metrics: client caption reports authenticated control round-trip time, **not input-to-photon latency**.
-
-## Limitations
-
-This is an experimental first pass. Hardware-specific compilation and runtime behavior must be confirmed by CI and testing on real machines. No measured latency claims. TCP can suffer head-of-line blocking, and capture/encode/display refresh add latency. Current default: up to 1920 pixels wide, 60 FPS and ~20 Mbit/s H.264; aspect ratio preserved. Text is lossy 4:2:0 video, not a lossless tile stream. Audio uses 48 kHz stereo PCM over the encrypted connection with bounded Windows playback buffers. When Windows audio is ready and the first audio sample is sent, the host attempts to mute the current Mac output device and restores it on normal disconnect/quit. Devices without a writable mute or volume control keep local playback. A forced termination may require manually restoring sound. No virtual display, resizing of the Mac's actual display, separate Mac app windows, or instantaneous clipboard synchronization. Local cursor does not eliminate application response latency. Automatic discovery can fail across VLANs, guest networks or firewalls.
-
-## Build from source
-
-Install the pinned [Blood compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and platform SDKs. macOS requires Xcode Command Line Tools; Windows requires LLVM and Visual Studio C++ Build Tools with Windows SDK. Run `blood test` and `blood build capillary.main --release -o CapillaryNetwork` (use a .exe extension on Windows). The GitHub workflow packages the macOS binary into an app bundle.
-
-Portable protocol tests (Linux test adapter only, requires OpenSSL development headers):
-
-```sh
-cc -std=c17 -Wall -Wextra -Werror -pthread tests/transport_test.c native/transport.c native/crypto.c -lcrypto -o transport-test
-./transport-test
+```text
+main.blood                 Entry point and session policy
+package.blood              Blood toolchain and native linkage
+native/
+    macos/
+        host.m             AppKit, capture, encoding and remote input
+        audio.h            Local output mute and restore
+    windows/
+        client.c           Win32, decoding, presentation and input
+        audio.h            PCM playback
+        devices.h          Saved Mac profiles
+    shared/
+        transport.c/.h     Sockets, authentication and encrypted records
+        crypto.c           Platform cryptography
+        device.h           Discovery and audio protocol constants
+        video.h            H.264 and NV12 helpers
+tests/                     Portable protocol and video tests
+packaging/                 macOS app metadata
+.github/workflows/          Automated builds and releases
 ```
 
+Blood 0.0.25 owns the entry point and configuration. C and Objective-C bridge native platform APIs:
+ScreenCaptureKit and VideoToolbox on macOS, Media Foundation and Direct3D 11 on Windows.
+The host encodes H.264; the client prefers hardware decoding and falls back to CPU decoding
+and Win32 GDI when needed. Audio uses 48 kHz stereo PCM.
 
-Protocol v2 requires updating both apps. The first launch of the new Mac host creates a persistent pairing key; pair once using that key. macOS Accessibility and Screen Recording permissions may need to be granted again after updating the ad-hoc-signed host. The audio routing and mouse path require testing on physical machines.
+## Build
+
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and the platform SDK
+(Xcode Command Line Tools on macOS; LLVM and Visual Studio C++ Build Tools with Windows SDK on Windows).
+
+```sh
+blood test
+blood build capillary.main --release -o CapillaryNetwork
+```
+
+Use a `.exe` output extension on Windows. The [release workflow](https://github.com/xt9y-org/CapillaryNetwork/actions)
+tests, builds, packages and publishes both apps on ordinary pushes to main or version tags.
+
+## Requirements and limitations
+
+- macOS 15+ on Apple Silicon; Windows 10/11 x64. Windows N may need the Media Feature Pack.
+- Releases are experimental, ad-hoc signed on macOS and unsigned on Windows. Verify release checksums.
+- Default stream: up to 1920 pixels wide, 60 FPS, approximately 20 Mbit/s. RTT in the window title is
+  control round-trip time, not input-to-photon latency.
+- Protocol v2 uses mutual PSK authentication, AES-256-CBC and HMAC-SHA256. It has not been security audited.
+  Use only on a trusted LAN; never expose the host port publicly or share pairing keys.
+- TCP and video processing introduce latency. This mirrors the primary Mac display; it is not a virtual display.
+- Some output devices cannot be muted automatically. Forced termination may require restoring Mac audio manually.
+  Audio routing and input still need physical-device verification.
+- Windows diagnostics: `%TEMP%\CapillaryNetwork.log`. Both apps must use compatible protocol versions.

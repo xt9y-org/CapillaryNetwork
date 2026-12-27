@@ -38,6 +38,7 @@ typedef struct {
     uint32_t limit;
     uint8_t *tx_buf, *rx_buf;
 } cn_session;
+
 int cn_random(void *out, size_t n);
 int cn_hmac(const uint8_t key[32], const void *data, size_t n, uint8_t out[32]);
 int cn_aes(int encrypt, const uint8_t key[32], const uint8_t iv[16], const uint8_t *in,
@@ -57,9 +58,9 @@ void cn_interrupt(cn_socket s);
 int cn_socket_setup(cn_socket s, int timeout_ms);
 cn_socket cn_listen(uint16_t port);
 cn_socket cn_connect(const char *ipv4, uint16_t port);
-int cn_session_open(cn_session *s, cn_socket sock, const uint8_t key[32], int host, uint32_t limit);
-void cn_session_free(cn_session *s);
-int cn_send(cn_session *s, uint8_t type, const void *data, uint32_t n);
-int cn_recv(cn_session *s, uint8_t *type, void *data, uint32_t capacity, uint32_t *n);
+int cn_session_open(cn_session * s, cn_socket sock, const uint8_t key[32], int host, uint32_t limit);
+void cn_session_free(cn_session * s);
+int cn_send(cn_session * s, uint8_t type, const void *data, uint32_t n);
+int cn_recv(cn_session * s, uint8_t *type, void *data, uint32_t capacity, uint32_t *n);
 #endif
 

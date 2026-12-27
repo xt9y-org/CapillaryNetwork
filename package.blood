@@ -6,12 +6,12 @@ Package {
     ffi: Ffi {
         symbols: ["cn_run"]
         macos: Link {
-            c_sources: ["native/transport.c", "native/crypto.c", "native/host.m"]
+            c_sources: ["native/shared/transport.c", "native/shared/crypto.c", "native/macos/host.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "VideoToolbox", "CoreGraphics", "ApplicationServices", "Security", "CoreAudio", "AudioToolbox"]
         }
         windows: Link {
-            c_sources: ["native/transport.c", "native/crypto.c", "native/client.c"]
+            c_sources: ["native/shared/transport.c", "native/shared/crypto.c", "native/windows/client.c"]
             c_flags: ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS", "-DUNICODE", "-D_UNICODE"]
             libs: ["ws2_32", "bcrypt", "user32", "gdi32", "ole32", "mfplat", "mf", "mfuuid", "evr", "d3d11", "dxgi", "dxguid", "d3d10", "comctl32", "crypt32", "winmm", "advapi32"]
         }
