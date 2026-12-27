@@ -1,0 +1,129 @@
+name: Build and publish
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capillary-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: '0.0.25'
+  BLOOD_TOOLCHAIN_AUTO: '0'
+  BLOOD_CPU: generic
+
+jobs:
+  transport:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test wire protocol
+        run: |
+          cc -std=c17 -Wall -Wextra -Werror -pthread tests/transport_test.c native/transport.c native/crypto.c -lcrypto -o transport-test
+          timeout 30 ./transport-test
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood
+        run: |
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Verify native transport
+        run: |
+          test "$(uname -m)" = arm64
+          cc -std=c17 -pthread tests/transport_test.c native/transport.c native/crypto.c -framework Security -o transport-test
+          ./transport-test
+      - name: Build and package macOS application
+        run: |
+          blood --version
+          blood test
+          mkdir -p dist/CapillaryNetwork.app/Contents/MacOS
+          blood build capillary.main --release -o dist/CapillaryNetwork.app/Contents/MacOS/CapillaryNetwork
+          cp packaging/Info.plist dist/CapillaryNetwork.app/Contents/Info.plist
+          plutil -lint dist/CapillaryNetwork.app/Contents/Info.plist
+          codesign --force --sign - dist/CapillaryNetwork.app
+          codesign --verify --strict dist/CapillaryNetwork.app
+          file dist/CapillaryNetwork.app/Contents/MacOS/CapillaryNetwork
+          ditto -c -k --sequesterRsrc --keepParent dist/CapillaryNetwork.app dist/CapillaryNetwork-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capillary-macos
+          path: dist/CapillaryNetwork-macOS-arm64.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $installer
+          $root = Join-Path $env:RUNNER_TEMP 'Blood'
+          & $installer -Version $env:BLOOD_VERSION -InstallRoot $root -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build and package Windows application
+        shell: pwsh
+        run: |
+          blood --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          blood build capillary.main --release -o dist/CapillaryNetwork-Windows-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path dist/CapillaryNetwork-Windows-x64.exe)) { throw "Missing release executable" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capillary-windows
+          path: dist/CapillaryNetwork-Windows-x64.exe
+          if-no-files-found: error
+
+  release:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [transport, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: capillary-*
+          path: dist
+          merge-multiple: true
+      - name: Publish binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          test -s CapillaryNetwork-Windows-x64.exe
+          test -s CapillaryNetwork-macOS-arm64.zip
+          sha256sum CapillaryNetwork-Windows-x64.exe CapillaryNetwork-macOS-arm64.zip > SHA256SUMS.txt
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v0.1.0-build.${GITHUB_RUN_NUMBER}"
+          fi
+          assets=(CapillaryNetwork-Windows-x64.exe CapillaryNetwork-macOS-arm64.zip SHA256SUMS.txt)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --prerelease --latest=false --title "CapillaryNetwork $tag" --notes "Experimental native build. No compiler required. Not notarized or Authenticode-signed. LAN only; latency and hardware decode have not been independently validated."
+          fi

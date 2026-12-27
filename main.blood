@@ -1,0 +1,41 @@
+namespace capillary
+
+// Session policy. The platform bridge owns native callback and COM lifetimes.
+const PORT: u32 = 47831
+const FPS: u32 = 60
+const WIDTH: u32 = 1920
+const MAX_RECORD: u32 = 4194304
+
+extern service Platform {
+    fn run(port: u32, fps: u32, width: u32, max_record: u32) -> i32 = "cn_run"
+}
+
+fn valid_policy(port: u32, fps: u32, width: u32, limit: u32) -> bool {
+    port > 1024 && port < 65535 && fps > 0 && fps <= 120 &&
+        width >= 640 && width <= 3840 && width % 2 == 0 &&
+        limit >= 65536 && limit <= 4194304
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !valid_policy(PORT, FPS, WIDTH, MAX_RECORD) {
+        std.sys.Stdio.write_out("Invalid CapillaryNetwork session policy\n")?
+        return
+    }
+    provide { Platform } {
+        let status = Platform.run(PORT, FPS, WIDTH, MAX_RECORD)
+        if status != 0 {
+            std.sys.Stdio.write_out("CapillaryNetwork stopped with error ${status}\n")?
+        }
+    }
+}
+
+test "default session policy is valid" {
+    assert valid_policy(PORT, FPS, WIDTH, MAX_RECORD)
+}
+
+test "invalid or unbounded configurations are rejected" {
+    assert !valid_policy(0, FPS, WIDTH, MAX_RECORD)
+    assert !valid_policy(PORT, 0, WIDTH, MAX_RECORD)
+    assert !valid_policy(PORT, FPS, 1919, MAX_RECORD)
+    assert !valid_policy(PORT, FPS, WIDTH, 4194305)
+}
