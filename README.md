@@ -15,7 +15,7 @@ The [Releases](https://github.com/xt9y-org/CapillaryNetwork/releases) page recei
 2. Launch the Mac host and grant Screen Recording and Accessibility in System Settings. Restart the host after granting Screen Recording if necessary.
 3. Launch the Windows client. It attempts local broadcast discovery. If the IP address is not detected, use the IPv4 address shown on the Mac.
 4. Copy the private 64-hex-character pairing key from the Mac to the Windows connection window, and connect. The Mac accepts only one authenticated connection at a time.
-5. The client presents the Mac's primary desktop. If native graphics decoding or presentation fails, it attempts CPU decoding and then a Win32 compatibility renderer. The Compatibility mode checkbox bypasses Direct3D. The masked pairing key is retained in the client window for reconnects only; it is not saved to disk. Windows diagnostics are written to `%TEMP%\CapillaryNetwork.log` (no pairing keys or screen data). Click inside the remote window for keyboard and mouse control. Close the host or client to disconnect. Restarting the host generates a fresh key.
+5. The client presents the Mac's primary desktop. If native graphics decoding or presentation fails, it attempts CPU decoding and then a Win32 compatibility renderer. The Compatibility mode checkbox bypasses Direct3D. The saved pairing key is encrypted at rest using Windows DPAPI. Windows diagnostics are written to `%TEMP%\CapillaryNetwork.log` (no pairing keys or screen data). Click inside the remote window for keyboard and mouse control. Close the host or client to disconnect. The host stores its randomly generated 256-bit pairing secret in the current Mac user’s local Keychain. It remains unchanged across restarts. Reset pairing key intentionally revokes saved connections. Windows stores authenticated Mac profiles encrypted with user-scoped DPAPI in HKCU and rediscovery matches the public device fingerprint before authenticating. Select a saved Mac to connect; forget it to delete its saved profile.
 
 The client renders its own Windows cursor. The host captures the Mac display without a cursor. Ctrl+Shift+V sends Windows clipboard text to the Mac. Ctrl+Shift+C requests the Mac clipboard into Windows. Windows shortcuts intercepted by the OS (such as Alt+Tab or Win+L) remain local. The keyboard mapping uses common physical keys, not IME/Unicode composition.
 
@@ -29,7 +29,7 @@ The client renders its own Windows cursor. The host captures the Mac display wit
 
 ## Limitations
 
-This is an experimental first pass. Hardware-specific compilation and runtime behavior must be confirmed by CI and testing on real machines. No measured latency claims. TCP can suffer head-of-line blocking, and capture/encode/display refresh add latency. Current default: up to 1920 pixels wide, 60 FPS and ~20 Mbit/s H.264; aspect ratio preserved. Text is lossy 4:2:0 video, not a lossless tile stream. No audio, virtual display, resizing of the Mac's actual display, separate Mac app windows, or instantaneous clipboard synchronization. Local cursor does not eliminate application response latency. Automatic discovery can fail across VLANs, guest networks or firewalls.
+This is an experimental first pass. Hardware-specific compilation and runtime behavior must be confirmed by CI and testing on real machines. No measured latency claims. TCP can suffer head-of-line blocking, and capture/encode/display refresh add latency. Current default: up to 1920 pixels wide, 60 FPS and ~20 Mbit/s H.264; aspect ratio preserved. Text is lossy 4:2:0 video, not a lossless tile stream. Audio uses 48 kHz stereo PCM over the encrypted connection with bounded Windows playback buffers. When Windows audio is ready and the first audio sample is sent, the host attempts to mute the current Mac output device and restores it on normal disconnect/quit. Devices without a writable mute or volume control keep local playback. A forced termination may require manually restoring sound. No virtual display, resizing of the Mac's actual display, separate Mac app windows, or instantaneous clipboard synchronization. Local cursor does not eliminate application response latency. Automatic discovery can fail across VLANs, guest networks or firewalls.
 
 ## Build from source
 
@@ -41,3 +41,6 @@ Portable protocol tests (Linux test adapter only, requires OpenSSL development h
 cc -std=c17 -Wall -Wextra -Werror -pthread tests/transport_test.c native/transport.c native/crypto.c -lcrypto -o transport-test
 ./transport-test
 ```
+
+
+Protocol v2 requires updating both apps. The first launch of the new Mac host creates a persistent pairing key; pair once using that key. macOS Accessibility and Screen Recording permissions may need to be granted again after updating the ad-hoc-signed host. The audio routing and mouse path require testing on physical machines.

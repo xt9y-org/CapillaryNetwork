@@ -121,7 +121,7 @@ static int transfer(cn_socket s,void *data,size_t n,int writing) {
 // Each connection has fresh nonces, mutual proof, and distinct keys in both directions.
 // Authenticate ciphertext and header before decrypting. Sequence numbers prevent replay.
 static int derive(const uint8_t key[32],const uint8_t nonces[64],uint8_t label,uint8_t out[32]) {
-    uint8_t msg[69]; memcpy(msg,"CN01",4);msg[4]=label;memcpy(msg+5,nonces,64);
+    uint8_t msg[69]; memcpy(msg,"CN02",4);msg[4]=label;memcpy(msg+5,nonces,64);
     return cn_hmac(key,msg,sizeof(msg),out);
 }
 int cn_session_open(cn_session *s,cn_socket sock,const uint8_t key[32],int host,uint32_t limit) {
@@ -129,12 +129,12 @@ int cn_session_open(cn_session *s,cn_socket sock,const uint8_t key[32],int host,
     if(limit<65536||limit>CN_LIMIT||!cn_socket_setup(sock,5000)) return 0;
     uint8_t nonce[64],proof[32],expected[32],magic[4]; int ok=0;
     if(host) {
-        if(!cn_random(nonce,32)||!transfer(sock,"CN01",4,1)||!transfer(sock,nonce,32,1)||
+        if(!cn_random(nonce,32)||!transfer(sock,"CN02",4,1)||!transfer(sock,nonce,32,1)||
            !transfer(sock,nonce+32,32,0)||!transfer(sock,proof,32,0)||
            !derive(key,nonce,1,expected)||!cn_equal(proof,expected,32)||
            !derive(key,nonce,2,proof)||!transfer(sock,proof,32,1)) goto done;
     } else {
-        if(!transfer(sock,magic,4,0)||memcmp(magic,"CN01",4)||!transfer(sock,nonce,32,0)||
+        if(!transfer(sock,magic,4,0)||memcmp(magic,"CN02",4)||!transfer(sock,nonce,32,0)||
            !cn_random(nonce+32,32)||!derive(key,nonce,1,proof)||
            !transfer(sock,nonce+32,32,1)||!transfer(sock,proof,32,1)||
            !transfer(sock,proof,32,0)||!derive(key,nonce,2,expected)||!cn_equal(proof,expected,32)) goto done;
@@ -163,7 +163,7 @@ void cn_session_free(cn_session *s) {
     cn_zero(s,sizeof(*s));s->socket=CN_BAD;
 }
 int cn_send(cn_session *s,uint8_t type,const void *data,uint32_t n) {
-    if(!s->tx_buf||type<CN_CONFIG||type>CN_PONG||n>s->limit||s->tx_seq==UINT64_MAX) return 0;
+    if(!s->tx_buf||type<CN_CONFIG||type>CN_NOTICE||n>s->limit||s->tx_seq==UINT64_MAX) return 0;
     uint8_t *b=s->tx_buf; uint32_t encrypted=0; memset(b,0,HEADER);
     b[0]=CN_VERSION;b[1]=type;cn_put64(b+8,s->tx_seq);
     if(!cn_random(b+16,16)||!cn_aes(1,s->tx_enc,b+16,data,n,b+HEADER,s->limit+16,&encrypted)) return 0;
@@ -177,7 +177,7 @@ int cn_recv(cn_session *s,uint8_t *type,void *data,uint32_t capacity,uint32_t *n
     uint8_t *b=s->rx_buf,mac[32];
     if(!transfer(s->socket,b,HEADER,0)) return 0;
     uint32_t len=cn_get32(b+4);
-    if(b[0]!=CN_VERSION||b[1]<CN_CONFIG||b[1]>CN_PONG||b[2]||b[3]||
+    if(b[0]!=CN_VERSION||b[1]<CN_CONFIG||b[1]>CN_NOTICE||b[2]||b[3]||
        len<16||len>s->limit+16||len%16||cn_get64(b+8)!=s->rx_seq) return 0;
     if(!transfer(s->socket,b+HEADER,len+TAG,0)||!cn_hmac(s->rx_mac,b,HEADER+len,mac)||
        !cn_equal(mac,b+HEADER+len,TAG)) return 0;
@@ -185,3 +185,4 @@ int cn_recv(cn_session *s,uint8_t *type,void *data,uint32_t capacity,uint32_t *n
     if(capacity<len+16||!cn_aes(0,s->rx_enc,b+16,b+HEADER,len,data,capacity,n)||*n>s->limit) return 0;
     *type=b[1];s->rx_seq++;return 1;
 }
+

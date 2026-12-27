@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "client_devices.h"
+#include "client_audio.h"
 
 #define SAFE_RELEASE(p) do { if(p) { (p)->lpVtbl->Release(p); (p)=NULL; } } while(0)
 static FILE *diagnostics;
@@ -33,7 +35,12 @@ static void trace_failure(const char *stage,HRESULT hr) {
 #define APP_CLIP (WM_APP+3)
 #define APP_RTT (WM_APP+4)
 #define APP_MODE (WM_APP+5)
-static HWND window,ipEdit,keyEdit,connectButton,hint,safeCheck;
+#define APP_NOTICE (WM_APP+6)
+static HWND window,ipEdit,keyEdit,connectButton,hint,safeCheck,savedList,savedTitle,forgetButton;
+static BOOL savedConnection;
+static uint8_t expectedID[32];
+static int discover_address(const uint8_t *wanted,char out[64]);
+static void refresh_saved(void);
 static BOOL safeMode;
 static wchar_t failureText[512];
 static SRWLOCK imageLock=SRWLOCK_INIT;
@@ -417,6 +424,8 @@ static HRESULT recover_decoder(Render *r) {
 static DWORD WINAPI run_client(void *arg) {
     (void)arg;const wchar_t *failure=L"Connection closed.";
     open_diagnostics();lastStage="startup";lastResult=S_OK;
+    SavedMac device={0};memcpy(device.key,pairingKey,32);memcpy(device.id,expectedID,32);
+    if(savedConnection) {char resolved[64];if(discover_address(expectedID,resolved)) memcpy(address,resolved,64);}
     cn_socket sock=cn_connect(address,(uint16_t)portNumber);
     if(sock==CN_BAD) {failure=L"Could not connect to Mac. Check the IP and firewall.";goto end_early;}
     AcquireSRWLockExclusive(&wireLock);active=sock;
@@ -425,6 +434,7 @@ static DWORD WINAPI run_client(void *arg) {
         failure=L"Pairing failed. Verify the key and Mac permissions.";goto end_socket;
     }
     cn_zero(pairingKey,32);
+    AudioPlayer *audio=calloc(1,sizeof(AudioPlayer));
     HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);
     HRESULT mf=FAILED(co)?co:MFStartup(MF_VERSION,MFSTARTUP_LITE);
     Render r={0};uint8_t *data=malloc(maxRecord+32);
@@ -432,6 +442,14 @@ static DWORD WINAPI run_client(void *arg) {
     if(FAILED(mf)||!data) {trace_failure("Initialize Media Foundation",FAILED(mf)?mf:E_OUTOFMEMORY);failure=failure_detail();goto end_render;}
     if(!cn_recv(&wire,&kind,data,maxRecord+32,&n)||kind!=CN_CONFIG||n!=12) {failure=L"Mac closed before sending video configuration.";goto end_render;}
     r.width=cn_get32(data);r.height=cn_get32(data+4);r.fps=cn_get32(data+8);
+    if(!cn_recv(&wire,&kind,data,maxRecord+32,&n)||kind!=CN_HOSTINFO||n<32||n>287||!cn_equal(data,expectedID,32)) {
+        failure=L"Host identity did not match the pairing key. Update both apps.";goto end_render;
+    }
+    int nameLen=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(char*)data+32,(int)n-32,device.name,127);
+    if(nameLen<=0) wcscpy(device.name,L"Mac");else device.name[nameLen]=0;
+    memcpy(device.ip,address,sizeof(device.ip));device.compatibility=safeMode;
+    if(!save_mac(&device)&&diagnostics) fprintf(diagnostics,"Could not save encrypted device profile.\n");
+    cn_zero(&device,sizeof(device));
     if(r.width<2||r.width>3840||r.height<2||r.height>2160||(r.width&1)||(r.height&1)||!r.fps||r.fps>120) {failure=L"Invalid remote video configuration.";goto end_render;}
     if(diagnostics) {fprintf(diagnostics,"Authenticated; video %ux%u @ %u FPS\n",r.width,r.height,r.fps);fflush(diagnostics);}
     r.codedWidth=r.width;r.codedHeight=r.height;r.stride=r.width;r.waitingForIDR=TRUE;
@@ -444,6 +462,9 @@ static DWORD WINAPI run_client(void *arg) {
     }
     if(FAILED(hr)) {failure=failure_detail();goto end_render;}
     InterlockedExchange(&frameWidth,(LONG)r.width);InterlockedExchange(&frameHeight,(LONG)r.height);
+    uint8_t audioReady=audio&&audio_open(audio)?1:0;
+    if(diagnostics) fprintf(diagnostics,"Windows audio playback %s\n",audioReady?"ready":"unavailable");
+    if(!cn_send(&wire,CN_AUDIO_STATE,&audioReady,1)) goto end_render;
     while(!InterlockedCompareExchange(&closing,0,0)&&cn_recv(&wire,&kind,data,maxRecord+32,&n)) {
         if(kind==CN_VIDEO&&n>8) {
             BOOL idr=cn_h264_idr(data+8,n-8);
@@ -458,6 +479,17 @@ static DWORD WINAPI run_client(void *arg) {
                 r.waitingForIDR=FALSE;hr=decode(&r,data+8,n-8);
             }
             if(FAILED(hr)) {failure=failure_detail();break;}
+        } else if(kind==CN_AUDIO&&n>0&&n<=CN_AUDIO_MAX&&n%4==0) {
+            if(audioReady&&!audio_play(audio,data,n)) {
+                audioReady=0;audio_close(audio);
+                AcquireSRWLockExclusive(&wireLock);cn_send(&wire,CN_AUDIO_STATE,&audioReady,1);ReleaseSRWLockExclusive(&wireLock);
+            }
+        } else if(kind==CN_NOTICE&&n>0&&n<=512) {
+            wchar_t *message=calloc(514,sizeof(wchar_t));
+            if(message) {
+                int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(char*)data,n,message,513);
+                if(count<=0||!PostMessageW(window,APP_NOTICE,0,(LPARAM)message)) free(message);
+            }
         } else if(kind==CN_CLIP&&n<=65536) clipboard_from_mac(data,n);
         else if(kind==CN_PONG&&n==8) {
             LARGE_INTEGER now;QueryPerformanceCounter(&now);
@@ -468,14 +500,14 @@ static DWORD WINAPI run_client(void *arg) {
     }
 end_render:
     InterlockedExchange(&connected,0);
-    render_free(&r);reset_image();free(data);
+    render_free(&r);reset_image();free(data);if(audio) {audio_close(audio);free(audio);}
     if(SUCCEEDED(mf)) MFShutdown();
     if(SUCCEEDED(co)) CoUninitialize();
 end_socket:
     AcquireSRWLockExclusive(&wireLock);
     cn_interrupt(sock);cn_close(sock);active=CN_BAD;cn_session_free(&wire);ReleaseSRWLockExclusive(&wireLock);
 end_early:
-    cn_zero(pairingKey,32);
+    cn_zero(&device,sizeof(device));cn_zero(pairingKey,32);
     if(diagnostics) {fprintf(diagnostics,"Session ended.\n");fclose(diagnostics);diagnostics=NULL;}
     PostMessageW(window,APP_END,0,(LPARAM)failure);return 0;
 }
@@ -534,28 +566,76 @@ static void start_connection(void) {
     char key[80];GetWindowTextA(ipEdit,address,sizeof(address));GetWindowTextA(keyEdit,key,sizeof(key));
     if(!cn_unhex(key,pairingKey)) {MessageBoxW(window,L"Paste the 64-character pairing key shown on your Mac.",L"CapillaryNetwork",MB_OK|MB_ICONINFORMATION);cn_zero(key,sizeof(key));return;}
     cn_zero(key,sizeof(key));
+    if(!cn_device_id(pairingKey,expectedID)) {cn_zero(pairingKey,32);return;}
     safeMode=SendMessageW(safeCheck,BM_GETCHECK,0,0)==BST_CHECKED;
-    EnableWindow(connectButton,FALSE);EnableWindow(safeCheck,FALSE);SetWindowTextW(hint,L"Connecting and waiting for video…");
+    EnableWindow(savedList,FALSE);EnableWindow(forgetButton,FALSE);EnableWindow(connectButton,FALSE);EnableWindow(safeCheck,FALSE);SetWindowTextW(hint,L"Connecting and waiting for video…");
     worker=CreateThread(NULL,0,run_client,NULL,0,NULL);
-    if(!worker) {EnableWindow(connectButton,TRUE);EnableWindow(safeCheck,TRUE);cn_zero(pairingKey,32);SetWindowTextW(hint,L"Could not start connection thread.");}
+    if(!worker) {EnableWindow(savedList,TRUE);EnableWindow(forgetButton,TRUE);EnableWindow(connectButton,TRUE);EnableWindow(safeCheck,TRUE);cn_zero(pairingKey,32);SetWindowTextW(hint,L"Could not start connection thread.");}
 }
-static void discover(void) {
-    cn_socket s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(s==CN_BAD) return;
+static int discover_address(const uint8_t *wanted,char out[64]) {
+    cn_socket sock=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(sock==CN_BAD) return 0;
     BOOL yes=TRUE;DWORD timeout=350;
-    setsockopt(s,SOL_SOCKET,SO_BROADCAST,(char*)&yes,sizeof(yes));
-    setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));
+    setsockopt(sock,SOL_SOCKET,SO_BROADCAST,(char*)&yes,sizeof(yes));
+    setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));
     struct sockaddr_in dst={0};dst.sin_family=AF_INET;dst.sin_port=htons((uint16_t)(portNumber+1));dst.sin_addr.s_addr=INADDR_BROADCAST;
-    sendto(s,"CN_FIND1",8,0,(struct sockaddr*)&dst,sizeof(dst));
-    char buf[16];struct sockaddr_in peer;int plen=sizeof(peer);
-    int n=recvfrom(s,buf,sizeof(buf),0,(struct sockaddr*)&peer,&plen);
-    if(n==8&&!memcmp(buf,"CN_HOST1",8)) {
-        char ip[INET_ADDRSTRLEN];if(inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip))) SetWindowTextA(ipEdit,ip);
+    sendto(sock,CN_DISCOVER_REQUEST,8,0,(struct sockaddr*)&dst,sizeof(dst));
+    uint8_t buf[CN_DISCOVER_SIZE];int ok=0;ULONGLONG deadline=GetTickCount64()+500;
+    while(GetTickCount64()<deadline) {
+        struct sockaddr_in peer;int plen=sizeof(peer);
+        int n=recvfrom(sock,(char*)buf,sizeof(buf),0,(struct sockaddr*)&peer,&plen);
+        if(n<=0) break;
+        if(n==CN_DISCOVER_SIZE&&!memcmp(buf,CN_DISCOVER_REPLY,8)&&(!wanted||cn_equal(wanted,buf+8,32))) {
+            memset(out,0,64);ok=inet_ntop(AF_INET,&peer.sin_addr,out,64)!=NULL;break;
+        }
     }
-    cn_close(s);
+    cn_close(sock);return ok;
+}
+static void refresh_saved(void) {
+    load_saved();SendMessageW(savedList,LB_RESETCONTENT,0,0);
+    for(int i=0;i<savedCount;i++) {
+        wchar_t label[256];swprintf(label,256,L"%ls  (%S)",saved[i].name,saved[i].ip);
+        SendMessageW(savedList,LB_ADDSTRING,0,(LPARAM)label);
+        if(cn_equal(saved[i].id,expectedID,32)) SendMessageW(savedList,LB_SETCURSEL,i,0);
+    }
+}
+static void connect_saved(void) {
+    if(worker) return;
+    LRESULT idx=SendMessageW(savedList,LB_GETCURSEL,0,0);
+    if(idx==LB_ERR||idx>=savedCount) return;
+    SavedMac *d=&saved[idx];char key[65];cn_hex(d->key,key);
+    SetWindowTextA(ipEdit,d->ip);SetWindowTextA(keyEdit,key);cn_zero(key,sizeof(key));
+    SendMessageW(safeCheck,BM_SETCHECK,d->compatibility?BST_CHECKED:BST_UNCHECKED,0);
+    savedConnection=TRUE;start_connection();
+}
+static LRESULT CALLBACK saved_list_proc(HWND list,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR ref) {
+    (void)ref;
+    if(msg==WM_RBUTTONDOWN&&!worker) {
+        LRESULT hit=SendMessageW(list,LB_ITEMFROMPOINT,0,l);
+        if(!HIWORD(hit)) SendMessageW(list,LB_SETCURSEL,LOWORD(hit),0);
+        return 0;
+    }
+    LRESULT result=DefSubclassProc(list,msg,w,l);
+    if(msg==WM_LBUTTONUP&&!worker) {
+        LRESULT hit=SendMessageW(list,LB_ITEMFROMPOINT,0,l);
+        if(!HIWORD(hit)) PostMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(5,LBN_DBLCLK),(LPARAM)list);
+    }
+    if(msg==WM_NCDESTROY) RemoveWindowSubclass(list,saved_list_proc,id);
+    return result;
+}
+static void layout_setup(HWND h) {
+    RECT rc;GetClientRect(h,&rc);
+    int left=max(270,rc.right*60/100),right=max(100,rc.right-left-24);
+    MoveWindow(hint,24,16,max(100,left-48),48,TRUE);
+    MoveWindow(ipEdit,24,70,max(100,left-48),27,TRUE);
+    MoveWindow(keyEdit,24,108,max(100,left-48),27,TRUE);
+    MoveWindow(savedTitle,left,20,right,26,TRUE);
+    MoveWindow(savedList,left,55,right,max(80,rc.bottom-120),TRUE);
+    MoveWindow(forgetButton,left,max(140,rc.bottom-52),right,28,TRUE);
 }
 static void show_setup(BOOL yes) {
     ShowWindow(ipEdit,yes?SW_SHOW:SW_HIDE);ShowWindow(keyEdit,yes?SW_SHOW:SW_HIDE);
     ShowWindow(connectButton,yes?SW_SHOW:SW_HIDE);ShowWindow(hint,yes?SW_SHOW:SW_HIDE);ShowWindow(safeCheck,yes?SW_SHOW:SW_HIDE);
+    ShowWindow(savedList,yes?SW_SHOW:SW_HIDE);ShowWindow(savedTitle,yes?SW_SHOW:SW_HIDE);ShowWindow(forgetButton,yes?SW_SHOW:SW_HIDE);
 }
 static const wchar_t *mode_name(LONG mode) {
     return mode==2?L"DXVA / D3D11":mode==1?L"CPU decode / D3D11":L"Compatibility mode";
@@ -571,23 +651,45 @@ static LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l) {
         connectButton=CreateWindowW(L"BUTTON",L"Connect",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON,24,148,125,32,h,(HMENU)3,NULL,NULL);
         hint=CreateWindowW(L"STATIC",L"Enter Mac IPv4 address and pairing key.",WS_CHILD|WS_VISIBLE,24,16,700,48,h,NULL,NULL,NULL);
         safeCheck=CreateWindowW(L"BUTTON",L"Compatibility mode (CPU decode and display)",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,24,190,420,28,h,(HMENU)4,NULL,NULL);
+        savedTitle=CreateWindowW(L"STATIC",L"Saved Macs",WS_CHILD|WS_VISIBLE,650,20,330,26,h,NULL,NULL,NULL);
+        savedList=CreateWindowExW(WS_EX_CLIENTEDGE,L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,650,55,330,400,h,(HMENU)5,NULL,NULL);
+        SetWindowSubclass(savedList,saved_list_proc,1,0);
+        forgetButton=CreateWindowW(L"BUTTON",L"Forget selected Mac",WS_CHILD|WS_VISIBLE,650,470,330,28,h,(HMENU)6,NULL,NULL);
         SendMessageW(ipEdit,EM_SETCUEBANNER,TRUE,(LPARAM)L"Mac IP address");
         SendMessageW(keyEdit,EM_SETCUEBANNER,TRUE,(LPARAM)L"64-character pairing key");
         SendMessageW(keyEdit,EM_SETLIMITTEXT,64,0);
         HFONT font=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        HWND controls[]={ipEdit,keyEdit,connectButton,hint,safeCheck};
-        for(int i=0;i<5;i++) SendMessageW(controls[i],WM_SETFONT,(WPARAM)font,TRUE);
-        discover();return 0;
-    case WM_COMMAND: if(LOWORD(w)==3&&HIWORD(w)==BN_CLICKED) start_connection();return 0;
+        HWND controls[]={ipEdit,keyEdit,connectButton,hint,safeCheck,savedTitle,savedList,forgetButton};
+        for(int i=0;i<8;i++) SendMessageW(controls[i],WM_SETFONT,(WPARAM)font,TRUE);
+        refresh_saved();layout_setup(h);
+        AppendMenuW(GetSystemMenu(h,FALSE),MF_SEPARATOR,0,NULL);
+        AppendMenuW(GetSystemMenu(h,FALSE),MF_STRING,0x1000,L"Disconnect from Mac");
+        char discovered[64];if(discover_address(NULL,discovered)) SetWindowTextA(ipEdit,discovered);
+        return 0;
+    case WM_COMMAND:
+        if(LOWORD(w)==3&&HIWORD(w)==BN_CLICKED) {savedConnection=FALSE;start_connection();}
+        if(LOWORD(w)==5&&(HIWORD(w)==LBN_SELCHANGE||HIWORD(w)==LBN_DBLCLK)) connect_saved();
+        if(LOWORD(w)==6&&HIWORD(w)==BN_CLICKED&&!worker) {
+            LRESULT idx=SendMessageW(savedList,LB_GETCURSEL,0,0);
+            if(idx!=LB_ERR&&idx<savedCount&&MessageBoxW(h,L"Remove this Mac from saved devices?",L"CapillaryNetwork",MB_YESNO|MB_ICONQUESTION)==IDYES) {
+                delete_mac(saved[idx].id);refresh_saved();SetWindowTextW(keyEdit,L"");
+            }
+        }
+        return 0;
     case APP_READY:
-        show_setup(FALSE);presentationMode=(LONG)w;update_title(h);
+        refresh_saved();lastX=lastY=-1;show_setup(FALSE);presentationMode=(LONG)w;update_title(h);
         SetFocus(h);SetTimer(h,1,2000,NULL);if(softwarePresent) InvalidateRect(h,NULL,FALSE);return 0;
     case APP_MODE:
         presentationMode=(LONG)w;update_title(h);return 0;
     case APP_END:
         if(worker) {WaitForSingleObject(worker,INFINITE);CloseHandle(worker);worker=NULL;}
-        KillTimer(h,1);show_setup(TRUE);EnableWindow(connectButton,TRUE);EnableWindow(safeCheck,TRUE);SetWindowTextW(connectButton,L"Reconnect");SetWindowTextW(hint,(const wchar_t*)l);
+        KillTimer(h,1);refresh_saved();show_setup(TRUE);EnableWindow(savedList,TRUE);EnableWindow(forgetButton,TRUE);EnableWindow(connectButton,TRUE);EnableWindow(safeCheck,TRUE);SetWindowTextW(connectButton,L"Reconnect");SetWindowTextW(hint,(const wchar_t*)l);
         SetWindowTextW(h,L"CapillaryNetwork");InvalidateRect(h,NULL,TRUE);return 0;
+    case APP_NOTICE: {
+        wchar_t *message=(wchar_t*)l;
+        MessageBoxW(h,message,L"CapillaryNetwork",MB_OK|MB_ICONINFORMATION);
+        free(message);return 0;
+    }
     case APP_CLIP: {
         HGLOBAL data=(HGLOBAL)l;
         if(OpenClipboard(h)) {EmptyClipboard();if(!SetClipboardData(CF_UNICODETEXT,data)) GlobalFree(data);CloseClipboard();}
@@ -617,7 +719,7 @@ static LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l) {
             ReleaseSRWLockShared(&imageLock);EndPaint(h,&ps);return 0;
         }
         break;
-    case WM_SIZE: if(softwarePresent) InvalidateRect(h,NULL,FALSE);break;
+    case WM_SIZE: if(savedList) layout_setup(h);if(softwarePresent) InvalidateRect(h,NULL,FALSE);break;
     case WM_ERASEBKGND: if(connected||softwarePresent) return 1;break;
     case WM_MOUSEMOVE: if(connected) mouse_record(GET_X_LPARAM(l),GET_Y_LPARAM(l),-1,0,0);return 0;
     case WM_LBUTTONDOWN:case WM_RBUTTONDOWN:case WM_MBUTTONDOWN:
@@ -628,12 +730,24 @@ static LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l) {
                   (m==WM_RBUTTONDOWN||m==WM_RBUTTONUP||m==WM_RBUTTONDBLCLK)?1:2;
             int down=m!=WM_LBUTTONUP&&m!=WM_RBUTTONUP&&m!=WM_MBUTTONUP;
             int clicks=(m==WM_LBUTTONDBLCLK||m==WM_RBUTTONDBLCLK||m==WM_MBUTTONDBLCLK)?2:1;
-            if(down) {mouseButtons|=1<<b;SetCapture(h);SetFocus(h);} else {mouseButtons&=~(1<<b);if(!mouseButtons)ReleaseCapture();}
+            if(down) {SetFocus(h);mouseButtons|=1<<b;SetCapture(h);}
             mouse_record(GET_X_LPARAM(l),GET_Y_LPARAM(l),b,down,clicks);
+            if(!down) {mouseButtons&=~(1<<b);if(!mouseButtons)ReleaseCapture();}
         }
         return 0;
+    case WM_XBUTTONDOWN:case WM_XBUTTONUP:case WM_XBUTTONDBLCLK:
+        if(connected) {
+            int b=GET_XBUTTON_WPARAM(w)==XBUTTON1?3:4,down=m!=WM_XBUTTONUP;
+            if(down) {SetFocus(h);mouseButtons|=1<<b;SetCapture(h);}
+            mouse_record(GET_X_LPARAM(l),GET_Y_LPARAM(l),b,down,m==WM_XBUTTONDBLCLK?2:1);
+            if(!down) {mouseButtons&=~(1<<b);if(!mouseButtons)ReleaseCapture();}
+        }
+        return TRUE;
+    case WM_CAPTURECHANGED:
+        if(connected&&mouseButtons) {mouseButtons=0;send_input(5,0,0,0);}
+        return 0;
     case WM_MOUSEWHEEL:case WM_MOUSEHWHEEL:
-        if(connected) {int delta=GET_WHEEL_DELTA_WPARAM(w)/3;send_input(3,m==WM_MOUSEWHEEL?(uint32_t)delta:0,m==WM_MOUSEHWHEEL?(uint32_t)-delta:0,0);}
+        if(connected) {POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(h,&pt);mouse_record(pt.x,pt.y,-1,0,0);int delta=GET_WHEEL_DELTA_WPARAM(w)/3;send_input(3,m==WM_MOUSEWHEEL?(uint32_t)delta:0,m==WM_MOUSEHWHEEL?(uint32_t)-delta:0,0);}
         return 0;
     case WM_KEYDOWN:case WM_SYSKEYDOWN:case WM_KEYUP:case WM_SYSKEYUP:
         if(connected) {
@@ -646,6 +760,11 @@ static LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l) {
         break;
     case WM_KILLFOCUS:
         if(connected) {send_input(5,0,0,0);mouseButtons=0;ReleaseCapture();}
+        break;
+    case WM_SYSCOMMAND:
+        if((w&0xfff0)==0x1000) {
+            AcquireSRWLockExclusive(&wireLock);cn_interrupt(active);ReleaseSRWLockExclusive(&wireLock);return 0;
+        }
         break;
     case WM_CLOSE:
         InterlockedExchange(&closing,1);
@@ -670,5 +789,7 @@ int32_t cn_run(uint32_t port,uint32_t fps,uint32_t width,uint32_t limit) {
     MSG msg;while(GetMessageW(&msg,NULL,0,0)>0) {TranslateMessage(&msg);DispatchMessageW(&msg);}
     if(worker) {WaitForSingleObject(worker,INFINITE);CloseHandle(worker);}
     MSG leftover;while(PeekMessageW(&leftover,NULL,APP_CLIP,APP_CLIP,PM_REMOVE)) GlobalFree((HGLOBAL)leftover.lParam);
+    cn_zero(saved,sizeof(saved));while(PeekMessageW(&leftover,NULL,APP_NOTICE,APP_NOTICE,PM_REMOVE)) free((void*)leftover.lParam);
     cn_net_stop();return 0;
 }
+

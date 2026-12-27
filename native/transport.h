@@ -17,13 +17,17 @@ typedef int cn_socket;
 #endif
 
 #define CN_LIMIT (4u * 1024u * 1024u)
-#define CN_VERSION 1
+#define CN_VERSION 2
 #define CN_CONFIG 1
 #define CN_VIDEO 2
 #define CN_INPUT 3
 #define CN_CLIP 4
 #define CN_PING 5
 #define CN_PONG 6
+#define CN_HOSTINFO 7
+#define CN_AUDIO 8
+#define CN_AUDIO_STATE 9
+#define CN_NOTICE 10
 #define CN_INPUT_SIZE 20
 #define CN_KEY_BYTES 32
 
@@ -58,3 +62,4 @@ void cn_session_free(cn_session *s);
 int cn_send(cn_session *s, uint8_t type, const void *data, uint32_t n);
 int cn_recv(cn_session *s, uint8_t *type, void *data, uint32_t capacity, uint32_t *n);
 #endif
+

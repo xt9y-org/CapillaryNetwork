@@ -29,6 +29,8 @@ jobs:
           timeout 30 ./transport-test
           cc -std=c17 -Wall -Wextra -Werror tests/video_test.c -o video-test
           ./video-test
+          cc -std=c17 -Wall -Wextra -Werror tests/device_test.c native/transport.c native/crypto.c -lcrypto -o device-test
+          ./device-test
 
   macos:
     runs-on: macos-15
@@ -129,3 +131,4 @@ jobs:
           else
             gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --prerelease --latest=false --title "CapillaryNetwork $tag" --notes "Experimental native build. No compiler required. Not notarized or Authenticode-signed. LAN only; latency and hardware decode have not been independently validated."
           fi
+
