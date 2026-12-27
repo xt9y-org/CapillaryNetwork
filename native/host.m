@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <ifaddrs.h>
+#include <sys/time.h>
 #include <net/if.h>
 #include <stdlib.h>
 #include <math.h>
