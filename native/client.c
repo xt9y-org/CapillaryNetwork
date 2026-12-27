@@ -5,7 +5,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
-#include <d3d10.h>
+#include <d3d10_1.h>
 #include <wchar.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
