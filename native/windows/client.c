@@ -40,6 +40,9 @@ static void trace_failure(const char *stage, HRESULT hr) {
 #define APP_RTT (WM_APP+4)
 #define APP_MODE (WM_APP+5)
 #define APP_NOTICE (WM_APP+6)
+#define APP_KEY (WM_APP+7)
+#define APP_KEYRESET (WM_APP+8)
+#define KEYBOARD_TIMER 2
 static HWND window, ipEdit, keyEdit, connectButton, hint, safeCheck, savedList, savedTitle, forgetButton;
 static BOOL savedConnection;
 static uint8_t expectedID[32];
@@ -62,6 +65,12 @@ static uint8_t pairingKey[32];
 static char address[64];
 static LARGE_INTEGER clockFreq;
 static LONG mouseButtons;
+static HHOOK keyboardHook;
+static BOOL keyboardReady, keyboardActive;
+static BYTE capturedKeys[768], virtualKeys[256], macKeys[128];
+static BOOL capsLocked, nativeDeadKey;
+static uint32_t keyboardLayout;
+static uint16_t keyboardEpoch;
 
 static int lastX = -1, lastY = -1;
 
@@ -810,8 +819,11 @@ end_early:
 
 // Keyboard and mouse forwarding.
 static uint32_t modifiers(void) {
-    return ((GetKeyState(VK_SHIFT)&0x8000) ? 1u : 0u) | ((GetKeyState(VK_CONTROL)&0x8000) ? 2u : 0u) |
-           ((GetKeyState(VK_MENU)&0x8000) ? 4u : 0u) | ((GetKeyState(VK_LWIN)&0x8000) || (GetKeyState(VK_RWIN)&0x8000) ? 8u : 0u);
+    return ((macKeys[56] || macKeys[60]) ? 1u : 0u) |
+           ((macKeys[59] || macKeys[62]) ? 2u : 0u) |
+           ((macKeys[58] || macKeys[61]) ? 4u : 0u) |
+           ((macKeys[55] || macKeys[54]) ? 8u : 0u) |
+           (capsLocked ? 16u : 0u);
 }
 
 static void send_input(uint32_t type, uint32_t a, uint32_t b, uint32_t c) {
@@ -824,10 +836,19 @@ static void send_input(uint32_t type, uint32_t a, uint32_t b, uint32_t c) {
     send_ui(CN_INPUT, p, sizeof(p));
 }
 
-static int mac_key(WPARAM vk, LPARAM flags) {
-    // Physical US scan code mapping preserves keyboard shortcuts and lets macOS apply its own layout.
-    int scan = (int)((flags >> 16)&255);
-    BOOL ex = (flags & (1L << 24)) != 0;
+static int mac_key(DWORD vk, DWORD scan, BOOL ex) {
+    // Set-1 scan codes -> Apple virtual key codes (ANSI, ISO and JIS).
+    static const int extraFunctionKeys[] = {105, 107, 113, 106, 64, 79, 80, 90};
+    if (vk >= VK_F13 && vk <= VK_F20) return extraFunctionKeys[vk - VK_F13];
+    if (vk == VK_SNAPSHOT) return 105;
+    if (vk == VK_PAUSE) return 113;
+    if (vk == VK_SCROLL) return 107;
+    if (vk == VK_LWIN) return 55;
+    if (vk == VK_RWIN) return 54;
+    if (scan == 0x70 || scan == 0x79) return 104; // JIS Kana / Convert
+    if (scan == 0x7b) return 102; // JIS Eisu / Nonconvert
+    if (scan == 0x7d) return 93;  // JIS Yen
+    if (scan == 0x73) return 94;  // JIS underscore
     if (ex) {
         switch (scan) {
         case 0x1c: return 76;
@@ -846,7 +867,7 @@ static int mac_key(WPARAM vk, LPARAM flags) {
         case 0x53: return 117;
         case 0x5b: return 55;
         case 0x5c: return 54;
-        default: break;
+        default: return -1;
         }
     }
     static const int map[89] = {
@@ -856,8 +877,6 @@ static int mac_key(WPARAM vk, LPARAM flags) {
         11, 45, 46, 43, 47, 44, 60, 67, 58, 49, 57, 122, 120, 99, 118, 96,
         97, 98, 100, 101, 109, 71, 107, 89, 91, 92, 78, 86, 87, 88, 69, 83,
         84, 85, 82, 65, -1, -1, 10, 103, 111};
-    if (vk == VK_LWIN) return 55;
-    if (vk == VK_RWIN) return 54;
     return scan < 89 ? map[scan] : -1;
 }
 
@@ -897,6 +916,127 @@ static void upload_clip(void) {
         GlobalUnlock(h);
     }
     CloseClipboard();
+}
+
+// The local desktop keeps its keyboard whenever the pointer leaves the remote window.
+static BOOL keyboard_inside(void) {
+    POINT pt;
+    RECT rect;
+    if (!keyboardReady || !InterlockedCompareExchange(&connected, 0, 0) ||
+        GetForegroundWindow() != window || GetFocus() != window ||
+        !GetCursorPos(&pt) || WindowFromPoint(pt) != window ||
+        !ScreenToClient(window, &pt) || !GetClientRect(window, &rect)) return FALSE;
+    return PtInRect(&rect, pt);
+}
+
+static void keyboard_reset(void) {
+    if (keyboardActive || mouseButtons) {
+        keyboardActive = FALSE;
+        keyboardEpoch++;
+        nativeDeadKey = FALSE;
+        memset(macKeys, 0, sizeof(macKeys));
+        memset(virtualKeys, 0, sizeof(virtualKeys));
+        mouseButtons = 0;
+        if (GetCapture() == window) ReleaseCapture();
+        if (connected) send_input(5, 0, 0, 0);
+    }
+}
+
+static void keyboard_sync_layout(void) {
+    wchar_t name[KL_NAMELENGTH];
+    uint32_t id = (uint32_t)(uintptr_t)GetKeyboardLayout(0) & 0xffffu;
+    if (GetKeyboardLayoutNameW(name)) id = (uint32_t)wcstoul(name, NULL, 16);
+    if (id != keyboardLayout) {
+        keyboardLayout = id;
+        send_input(CN_INPUT_LAYOUT, id, 0, 0);
+    }
+}
+
+static void keyboard_refresh(void) {
+    if (!keyboard_inside()) {
+        keyboard_reset();
+        return;
+    }
+    if (!keyboardActive) {
+        keyboardActive = TRUE;
+        capsLocked = (GetKeyState(VK_CAPITAL) & 1) != 0;
+        keyboardLayout = UINT32_MAX;
+        keyboard_sync_layout();
+    }
+}
+
+static unsigned key_slot(DWORD vk, DWORD scan, BOOL extended) {
+    return scan && scan < 256 ? scan + (extended ? 256u : 0u) : 512u + (vk & 255u);
+}
+
+static LRESULT CALLBACK keyboard_proc(int code, WPARAM w, LPARAM l) {
+    if (code != HC_ACTION) return CallNextHookEx(keyboardHook, code, w, l);
+    const KBDLLHOOKSTRUCT *key = (const KBDLLHOOKSTRUCT*)l;
+    BOOL up = (key->flags & LLKHF_UP) != 0;
+    BOOL extended = (key->flags & LLKHF_EXTENDED) != 0;
+    unsigned slot = key_slot(key->vkCode, key->scanCode, extended);
+    BOOL inside = keyboard_inside();
+
+    // Never capture input intended for another window or the secure desktop.
+    // Finish suppressing keys whose down event we consumed, even if the pointer left.
+    if (!inside) {
+        if (keyboardActive) PostMessageW(window, APP_KEYRESET, keyboardEpoch, 0);
+        if (capturedKeys[slot]) {
+            if (up) capturedKeys[slot] = 0;
+            return 1;
+        }
+        return CallNextHookEx(keyboardHook, code, w, l);
+    }
+    // A key held before capture began belongs to the local desktop.
+    if (up && !capturedKeys[slot]) return CallNextHookEx(keyboardHook, code, w, l);
+
+    LPARAM event = (LPARAM)((key->scanCode & 255u) | (extended ? 256u : 0u) |
+                           (up ? 512u : 0u) | ((uint32_t)keyboardEpoch << 16));
+    if (!PostMessageW(window, APP_KEY, key->vkCode, event))
+        return CallNextHookEx(keyboardHook, code, w, l);
+    capturedKeys[slot] = !up;
+    return 1;
+}
+
+static void keyboard_event(DWORD vk, DWORD scan, BOOL extended, BOOL down) {
+    keyboard_refresh();
+    if (!keyboardActive) return;
+    keyboard_sync_layout();
+    int key = mac_key(vk, scan, extended);
+    if (key < 0 || vk > 255 || (!down && !macKeys[key])) return;
+    BOOL repeat = down && macKeys[key];
+    if (vk == VK_CAPITAL && down && !repeat) capsLocked = !capsLocked;
+    virtualKeys[vk] = down ? 0x80 : 0;
+    macKeys[key] = (BYTE)down;
+    if (!down) {
+        send_input(4, (uint32_t)key, 0, 0);
+        return;
+    }
+    // Exact printable characters use the Windows layout (including AltGr).
+    // Physical keys remain intact for shortcuts, games and native dead-key composition.
+    BOOL altGr = macKeys[61] && macKeys[59] && !macKeys[58];
+    BOOL text = !macKeys[55] && !macKeys[54] &&
+                ((!macKeys[59] && !macKeys[62] && !macKeys[58] && !macKeys[61]) || altGr);
+    if (text && !(key >= 54 && key <= 62)) {
+        BYTE state[256];
+        memcpy(state, virtualKeys, sizeof(state));
+        state[VK_SHIFT] = (macKeys[56] || macKeys[60]) ? 0x80 : 0;
+        state[VK_CONTROL] = altGr ? 0x80 : 0;
+        state[VK_MENU] = altGr ? 0x80 : 0;
+        state[VK_CAPITAL] = capsLocked ? 1 : 0;
+        state[VK_NUMLOCK] = (BYTE)(GetKeyState(VK_NUMLOCK) & 1);
+        WCHAR chars[8];
+        // Bit 2 prevents modifying Windows' own dead-key state.
+        int n = ToUnicodeEx(vk, scan, state, chars, 8, 4, GetKeyboardLayout(0));
+        if (n < 0) nativeDeadKey = TRUE;
+        else if (nativeDeadKey) nativeDeadKey = FALSE; // Let the Apple layout finish composing.
+        else if (n > 0 && n <= 2 && chars[0] >= 32 && chars[0] != 127) {
+            uint32_t utf16 = chars[0] | (n == 2 ? (uint32_t)chars[1] << 16 : 0);
+            send_input(4, (uint32_t)key, 1, utf16);
+            return;
+        }
+    }
+    send_input(4, (uint32_t)key, 1, (uint32_t)repeat);
 }
 
 // Connection setup and saved Mac discovery.
@@ -1060,6 +1200,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         layout_setup(h);
         AppendMenuW(GetSystemMenu(h, FALSE), MF_SEPARATOR, 0, NULL);
         AppendMenuW(GetSystemMenu(h, FALSE), MF_STRING, 0x1000, L"Disconnect from Mac");
+        AppendMenuW(GetSystemMenu(h, FALSE), MF_STRING, 0x1010, L"Send clipboard to Mac");
+        AppendMenuW(GetSystemMenu(h, FALSE), MF_STRING, 0x1020, L"Get clipboard from Mac");
         char discovered[64];
         if (discover_address(NULL, discovered)) SetWindowTextA(ipEdit, discovered);
         return 0;
@@ -1085,6 +1227,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         presentationMode = (LONG)w;
         update_title(h);
         SetFocus(h);
+        keyboardReady = TRUE;
+        keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, GetModuleHandleW(NULL), 0);
+        if (!keyboardHook)
+            MessageBoxW(h, L"Exclusive keyboard capture is unavailable. Normal keyboard forwarding still works.",
+                        L"CapillaryNetwork", MB_OK | MB_ICONWARNING);
+        SetTimer(h, KEYBOARD_TIMER, 30, NULL);
+        keyboard_refresh();
         SetTimer(h, 1, 2000, NULL);
         if (softwarePresent) InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -1093,6 +1242,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         update_title(h);
         return 0;
     case APP_END:
+        keyboardReady = FALSE;
+        keyboardEpoch++;
+        keyboard_reset();
+        KillTimer(h, KEYBOARD_TIMER);
+        if (keyboardHook) {
+            UnhookWindowsHookEx(keyboardHook);
+            keyboardHook = NULL;
+        }
+        memset(capturedKeys, 0, sizeof(capturedKeys));
         if (worker) {
             WaitForSingleObject(worker, INFINITE);
             CloseHandle(worker);
@@ -1131,7 +1289,21 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetWindowTextW(h, title);
         return 0;
     }
+    case APP_KEY:
+        if ((uint16_t)((uint32_t)l >> 16) == keyboardEpoch)
+            keyboard_event((DWORD)w, (DWORD)l & 255u, (l & 256) != 0, (l & 512) == 0);
+        return 0;
+    case APP_KEYRESET:
+        if ((uint16_t)w == keyboardEpoch) keyboard_reset();
+        return 0;
+    case WM_INPUTLANGCHANGE:
+        if (keyboardActive) keyboard_sync_layout();
+        break;
     case WM_TIMER:
+        if (w == KEYBOARD_TIMER) {
+            keyboard_refresh();
+            return 0;
+        }
         if (w == 1 && connected) {
             LARGE_INTEGER t;
             uint8_t p[8];
@@ -1174,7 +1346,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (connected || softwarePresent) return 1;
         break;
     case WM_MOUSEMOVE:
-        if (connected) mouse_record(GET_X_LPARAM(l), GET_Y_LPARAM(l), -1, 0, 0);
+        keyboard_refresh();
+        if (keyboardActive) {
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, h, 0};
+            TrackMouseEvent(&track);
+            mouse_record(GET_X_LPARAM(l), GET_Y_LPARAM(l), -1, 0, 0);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        keyboard_reset();
+        lastX = lastY = -1;
         return 0;
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
@@ -1221,8 +1402,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_CAPTURECHANGED:
         if (connected && mouseButtons) {
-            mouseButtons = 0;
-            send_input(5, 0, 0, 0);
+            if (keyboardActive) keyboard_reset();
+            else {
+                mouseButtons = 0;
+                send_input(5, 0, 0, 0);
+            }
         }
         return 0;
     case WM_MOUSEWHEEL:
@@ -1239,31 +1423,28 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SYSKEYDOWN:
     case WM_KEYUP:
     case WM_SYSKEYUP:
-        if (connected) {
-            BOOL down = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
-            if (down && (modifiers()&3) == 3 && w == 'V') {
-                upload_clip();
-                return 0;
-            }
-            if (down && (modifiers()&3) == 3 && w == 'C') {
-                send_ui(CN_CLIP, "", 0);
-                return 0;
-            }
-            int k = mac_key(w, l);
-            if (k >= 0) {
-                send_input(4, (uint32_t)k, down, 0);
-            }
+        if (keyboard_inside()) {
+            DWORD vk = (DWORD)w, scan = ((DWORD)l >> 16) & 255u;
+            BOOL extended = (l & (1L << 24)) != 0;
+            if (vk == VK_SHIFT) vk = scan == 0x36 ? VK_RSHIFT : VK_LSHIFT;
+            if (vk == VK_CONTROL) vk = extended ? VK_RCONTROL : VK_LCONTROL;
+            if (vk == VK_MENU) vk = extended ? VK_RMENU : VK_LMENU;
+            keyboard_event(vk, scan, extended, m == WM_KEYDOWN || m == WM_SYSKEYDOWN);
             return 0;
         }
         break;
     case WM_KILLFOCUS:
-        if (connected) {
-            send_input(5, 0, 0, 0);
-            mouseButtons = 0;
-            ReleaseCapture();
-        }
+        keyboard_reset();
         break;
     case WM_SYSCOMMAND:
+        if (connected && (w & 0xfff0) == 0x1010) {
+            upload_clip();
+            return 0;
+        }
+        if (connected && (w & 0xfff0) == 0x1020) {
+            send_ui(CN_CLIP, "", 0);
+            return 0;
+        }
         if ((w & 0xfff0) == 0x1000) {
             AcquireSRWLockExclusive(&wireLock);
             cn_interrupt(active);
@@ -1272,6 +1453,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     case WM_CLOSE:
+        keyboardReady = FALSE;
+        keyboard_reset();
+        if (keyboardHook) {
+            UnhookWindowsHookEx(keyboardHook);
+            keyboardHook = NULL;
+        }
         InterlockedExchange(&closing, 1);
         AcquireSRWLockExclusive(&wireLock);
         cn_interrupt(active);

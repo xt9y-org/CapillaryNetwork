@@ -29,6 +29,7 @@ typedef int cn_socket;
 #define CN_AUDIO_STATE 9
 #define CN_NOTICE 10
 #define CN_INPUT_SIZE 20
+#define CN_INPUT_LAYOUT 6
 #define CN_KEY_BYTES 32
 
 typedef struct {

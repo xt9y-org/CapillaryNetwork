@@ -3,6 +3,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreVideo/CoreVideo.h>
+#import <Carbon/Carbon.h>
 #include "../shared/transport.h"
 #include "../shared/device.h"
 #import <Security/Security.h>
@@ -251,6 +252,123 @@ static void audio_sample(Host *h, CMSampleBufferRef sample) {
 }
 @end
 
+// Match Windows KLIDs to system-provided Apple keyboard layouts.
+// These references are owned by the main thread and restored at session end.
+static TISInputSourceRef previousLayout, selectedLayout;
+static bool enabledLayout;
+
+static const char *apple_layout(uint32_t id) {
+    switch (id) {
+    case 0x00000409: return "com.apple.keylayout.US";
+    case 0x00010409: return "com.apple.keylayout.Dvorak";
+    case 0x00020409: return "com.apple.keylayout.USInternational-PC";
+    case 0x00000407: return "com.apple.keylayout.German";
+    case 0x00000807: return "com.apple.keylayout.SwissGerman";
+    case 0x00000809: return "com.apple.keylayout.British";
+    case 0x0000040c: return "com.apple.keylayout.French";
+    case 0x0000100c: return "com.apple.keylayout.SwissFrench";
+    case 0x0000080c: return "com.apple.keylayout.Belgian";
+    case 0x0000040a:
+    case 0x0001040a: return "com.apple.keylayout.Spanish-ISO";
+    case 0x00000410: return "com.apple.keylayout.Italian";
+    case 0x00000416: return "com.apple.keylayout.Brazilian";
+    case 0x00000816: return "com.apple.keylayout.Portuguese";
+    case 0x00000406: return "com.apple.keylayout.Danish";
+    case 0x0000040b: return "com.apple.keylayout.Finnish";
+    case 0x00000414: return "com.apple.keylayout.Norwegian";
+    case 0x0000041d: return "com.apple.keylayout.Swedish";
+    case 0x00000419: return "com.apple.keylayout.Russian";
+    case 0x00000408: return "com.apple.keylayout.Greek";
+    case 0x00000415: return "com.apple.keylayout.Polish";
+    case 0x00000405: return "com.apple.keylayout.Czech";
+    case 0x0000040e: return "com.apple.keylayout.Hungarian";
+    case 0x00000413: return "com.apple.keylayout.Dutch";
+    case 0x0000041f: return "com.apple.keylayout.TurkishQ";
+    default: return NULL;
+    }
+}
+
+static CFStringRef layout_language(uint32_t id) {
+    // Primary LANGID, used when there is no exact built-in layout ID.
+    switch (id & 0x3ffu) {
+    case 0x01: return CFSTR("ar");
+    case 0x04: return CFSTR("zh");
+    case 0x05: return CFSTR("cs");
+    case 0x06: return CFSTR("da");
+    case 0x07: return CFSTR("de");
+    case 0x08: return CFSTR("el");
+    case 0x09: return CFSTR("en");
+    case 0x0a: return CFSTR("es");
+    case 0x0b: return CFSTR("fi");
+    case 0x0c: return CFSTR("fr");
+    case 0x0d: return CFSTR("he");
+    case 0x0e: return CFSTR("hu");
+    case 0x10: return CFSTR("it");
+    case 0x11: return CFSTR("ja");
+    case 0x12: return CFSTR("ko");
+    case 0x13: return CFSTR("nl");
+    case 0x14: return CFSTR("no");
+    case 0x15: return CFSTR("pl");
+    case 0x16: return CFSTR("pt");
+    case 0x19: return CFSTR("ru");
+    case 0x1d: return CFSTR("sv");
+    case 0x1f: return CFSTR("tr");
+    case 0x22: return CFSTR("uk");
+    default: return NULL;
+    }
+}
+
+static void restore_keyboard_layout(void) {
+    if (!selectedLayout) return;
+    TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
+    if (previousLayout && current && CFEqual(current, selectedLayout))
+        TISSelectInputSource(previousLayout);
+    if (current) CFRelease(current);
+    if (enabledLayout) {
+        current = TISCopyCurrentKeyboardInputSource();
+        if (current && !CFEqual(current, selectedLayout)) TISDisableInputSource(selectedLayout);
+        if (current) CFRelease(current);
+    }
+    if (previousLayout) CFRelease(previousLayout);
+    CFRelease(selectedLayout);
+    previousLayout = selectedLayout = NULL;
+    enabledLayout = false;
+}
+
+static void select_keyboard_layout(uint32_t id) {
+    restore_keyboard_layout();
+    const char *identifier = apple_layout(id);
+    TISInputSourceRef source = NULL;
+    if (identifier) {
+        NSDictionary *query = @{(__bridge NSString*)kTISPropertyInputSourceID:
+                                  [NSString stringWithUTF8String:identifier]};
+        CFArrayRef sources = TISCreateInputSourceList((__bridge CFDictionaryRef)query, true);
+        if (sources) {
+            if (CFArrayGetCount(sources)) {
+                source = (TISInputSourceRef)CFArrayGetValueAtIndex(sources, 0);
+                CFRetain(source);
+            }
+            CFRelease(sources);
+        }
+    }
+    CFStringRef language = layout_language(id);
+    if (!source && language) source = TISCopyInputSourceForLanguage(language);
+    if (!source) return;
+
+    previousLayout = TISCopyCurrentKeyboardInputSource();
+    if (!previousLayout || CFEqual(previousLayout, source)) {
+        if (previousLayout) CFRelease(previousLayout);
+        previousLayout = NULL;
+        CFRelease(source);
+        return;
+    }
+    selectedLayout = source;
+    CFBooleanRef enabled = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled);
+    if (enabled != kCFBooleanTrue && TISEnableInputSource(source) == noErr)
+        enabledLayout = true;
+    if (TISSelectInputSource(source) != noErr) restore_keyboard_layout();
+}
+
 // Remote keyboard and mouse events.
 static void event_post(CGEventRef e, CGEventFlags flags) {
     if (e) {
@@ -258,6 +376,18 @@ static void event_post(CGEventRef e, CGEventFlags flags) {
         CGEventPost(kCGHIDEventTap, e);
         CFRelease(e);
     }
+}
+
+static bool modifier_key(uint32_t key) {
+    return key >= 54 && key <= 62;
+}
+
+static void post_key(uint32_t key, bool down, bool repeat, CGEventFlags flags) {
+    CGEventRef event = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)key, down);
+    if (!event) return;
+    if (modifier_key(key)) CGEventSetType(event, kCGEventFlagsChanged);
+    else CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, repeat);
+    event_post(event, flags);
 }
 
 static CGPoint current_position(void) {
@@ -269,7 +399,7 @@ static CGPoint current_position(void) {
 
 static void release_input(Host *h) {
     for (int k = 0; k < 128; k++) if (h->keys[k]) {
-        event_post(CGEventCreateKeyboardEvent(NULL, (CGKeyCode)k, false), 0);
+        post_key((uint32_t)k, false, false, 0);
         h->keys[k] = false;
     }
     CGPoint p = current_position();
@@ -300,7 +430,14 @@ static void input(Host *h, const uint8_t *p, uint32_t n) {
         release_input(h);
         return;
     }
+    if (kind == CN_INPUT_LAYOUT) {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            if (!atomic_load(&quitting)) select_keyboard_layout(a);
+        });
+        return;
+    }
     CGEventFlags f = 0;
+    if (d & 16) f |= kCGEventFlagMaskAlphaShift;
     if (d & 1) f |= kCGEventFlagMaskShift;
     if (d & 2) f |= kCGEventFlagMaskControl;
     if (d & 4) f |= kCGEventFlagMaskAlternate;
@@ -354,8 +491,22 @@ static void input(Host *h, const uint8_t *p, uint32_t n) {
         if (y >= -1000 && y <= 1000 && x >= -1000 && x <= 1000)
             event_post(CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, y, x), f);
     } else if (kind == 4 && a < 128 && b <= 1) {
+        bool repeat = b && h->keys[a];
         h->keys[a] = b != 0;
-        event_post(CGEventCreateKeyboardEvent(NULL, (CGKeyCode)a, b != 0), f);
+        // The formerly reserved field carries optional UTF-16 on key-down.
+        // Older hosts ignore it and still receive the physical key event.
+        if (b && c >= 32 && !modifier_key(a)) {
+            UniChar characters[2] = {(UniChar)c, (UniChar)(c >> 16)};
+            CGEventRef event = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)a, true);
+            if (event) {
+                CGEventKeyboardSetUnicodeString(event, characters[1] ? 2 : 1, characters);
+                CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, repeat);
+                CGEventFlags textFlags = f & ~(kCGEventFlagMaskControl | kCGEventFlagMaskAlternate);
+                event_post(event, textFlags);
+            }
+        } else {
+            post_key(a, b != 0, repeat || c == 1, f);
+        }
     }
 }
 
@@ -539,6 +690,8 @@ cleanup:
         CFRelease(h.encoder);
     }
     release_input(&h);
+    if (!atomic_load(&quitting))
+        dispatch_sync(dispatch_get_main_queue(), ^{ restore_keyboard_layout(); });
     free(incoming);
     free(h.raw);
     free(h.packet);
@@ -590,6 +743,7 @@ static void discovery(void) {
 - (void)applicationWillTerminate:(NSNotification *)n {
     (void)n;
     atomic_store(&quitting, true);
+    restore_keyboard_layout();
     restore_output();
     pthread_mutex_lock(&activeLock);
     cn_interrupt(activeSocket);
